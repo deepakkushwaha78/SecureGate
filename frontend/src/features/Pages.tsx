@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useState, lazy, Suspense, type ReactNode } from "react";
 import {
   type Audit,
   type Grant,
@@ -20,6 +20,12 @@ import {
   actionName,
   time,
 } from "../components/ui";
+
+const RecordingPlayer = lazy(() =>
+  import("./RecordingPlayer").then((module) => ({
+    default: module.RecordingPlayer,
+  })),
+);
 
 export type ConsolePage =
   | "overview"
@@ -522,6 +528,7 @@ export function AccessPage({ revision, grant, confirm }: Props) {
 
 export function SessionsPage({ revision, confirm }: Props) {
   const [page, setPage] = useState(0);
+  const [recording, setRecording] = useState<number | null>(null);
   const { data, error, loading } = useResource<Page<Session>>(
     `/admin/sessions?offset=${page * 15}`,
     revision,
@@ -550,6 +557,7 @@ export function SessionsPage({ revision, confirm }: Props) {
                   <th>Machine</th>
                   <th>Started</th>
                   <th>Status</th>
+                  <th>Recording</th>
                   <th className="right">Actions</th>
                 </tr>
               </thead>
@@ -571,6 +579,45 @@ export function SessionsPage({ revision, confirm }: Props) {
                       >
                         {row.status}
                       </Badge>
+                    </td>
+                    <td>
+                      <div className="recording-cell">
+                        {["ready", "truncated", "interrupted"].includes(
+                          row.recording_status || "",
+                        ) ? (
+                          <>
+                            <button onClick={() => setRecording(row.id)}>
+                              Replay
+                              {row.recording_status !== "ready"
+                                ? " (partial)"
+                                : ""}
+                            </button>
+                            <button
+                              className="text-button danger-text"
+                              aria-label={`Delete recording ${row.id}`}
+                              onClick={() =>
+                                confirm({
+                                  title: "Delete this recording?",
+                                  description:
+                                    "This permanently removes the terminal output. Session and audit metadata are retained.",
+                                  label: "Delete recording",
+                                  path: `/admin/recordings/${row.id}`,
+                                  method: "DELETE",
+                                  message: "Recording deleted.",
+                                })
+                              }
+                            >
+                              Delete
+                            </button>
+                          </>
+                        ) : (
+                          <span className="muted">
+                            {(
+                              row.recording_status || "not_recorded"
+                            ).replaceAll("_", " ")}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="right">
                       {row.status === "active" ? (
@@ -608,6 +655,14 @@ export function SessionsPage({ revision, confirm }: Props) {
         )}
         <Pager total={data?.total ?? 0} page={page} setPage={setPage} />
       </section>
+      {recording !== null && (
+        <Suspense fallback={<Loading />}>
+          <RecordingPlayer
+            sessionId={recording}
+            close={() => setRecording(null)}
+          />
+        </Suspense>
+      )}
     </>
   );
 }
@@ -848,6 +903,14 @@ export function SettingsPage({ summary }: { summary?: Overview }) {
               </dd>
             </div>
             <div>
+              <dt>Session recording</dt>
+              <dd>
+                {settings?.recording_enabled
+                  ? `Enabled · ${settings.recording_retention_days} day retention`
+                  : "Disabled"}
+              </dd>
+            </div>
+            <div>
               <dt>Cross-origin connections</dt>
               <dd>Blocked</dd>
             </div>
@@ -861,9 +924,10 @@ export function SettingsPage({ summary }: { summary?: Overview }) {
           <p>
             This installation uses local accounts and a locally issued TLS
             certificate. MFA is available under My security. SSO, high
-            availability, and session recording require additional
-            implementation. OpenBao must be unsealed after a restart, and its
-            AppRole Secret ID needs rotation before expiry.
+            availability require additional implementation. Encrypted session
+            recordings can be enabled by deployment configuration. OpenBao must
+            be unsealed after a restart, and its AppRole Secret ID needs
+            rotation before expiry.
           </p>
         </div>
       </section>

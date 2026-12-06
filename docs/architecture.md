@@ -29,3 +29,8 @@ Overview statistics are database aggregates. Enabled inventory status indicates 
 Groups have explicit memberships, VM grants, and exact environment grants. Authorization is an additive union of direct assignments and enabled groups, shared by all four access-check paths. The migration adds seven new tables without rewriting existing users, VM pins, assignments, or sessions.
 
 MFA uses encrypted TOTP seeds and hashed one-use recovery codes. Password-only login on an enrolled account returns an MFA challenge and never creates a browser session. Enrollment confirmation and proof verification serialize on the account, with monotonic TOTP counters to prevent replay. Per-account security-attempt limits complement login IP limits. Password changes rotate the current opaque token and revoke other browser sessions. Operator recovery is a local CLI action and revokes every session. See the groups/MFA guide for operational details.
+
+
+## Session recording
+
+The SSH bridge records output before delivering it to the browser and records resize controls. Input frames and credential-provider data do not enter the recorder. Encrypted, ordered per-session artifacts live in a separate persistent volume; database metadata links them to terminal tickets. Completed files have a final authenticated frame and a digest checked before replay. Administrators access recordings through cookie-authenticated, audited APIs. The client player renders bytes in a read-only xterm instance. See the recording guide for quotas, retention, partial/crash behavior and operational boundaries.

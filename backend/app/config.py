@@ -1,3 +1,4 @@
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
@@ -15,5 +16,13 @@ class Settings(BaseSettings):
     bao_secret_id: str = ""
 
     mfa_encryption_key: str = ""
+    recording_enabled: bool = False
+    recording_encryption_key: str = ""
+    recording_dir: str = "/var/lib/securegate/recordings"
+    recording_retention_days: int = Field(default=7, ge=1, le=365)
+    recording_max_bytes: int = Field(default=8 * 1024 * 1024, ge=16384, le=128 * 1024 * 1024)
+    recording_total_bytes: int = Field(default=1024 * 1024 * 1024, ge=16384)
+    recording_max_events: int = Field(default=20000, ge=10, le=100000)
+
 
 settings = Settings()

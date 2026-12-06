@@ -3,6 +3,7 @@ import secrets
 from datetime import timedelta
 from contextlib import suppress
 import asyncssh
+from starlette.websockets import WebSocketDisconnect
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket
 from pydantic import BaseModel, Field, ConfigDict
 from sqlalchemy import select, func, delete
@@ -18,11 +19,14 @@ from .groups import router as groups_router
 from .authz import access_condition
 from .account import router as account_router
 from . import mfa
+from .recordings import router as recordings_router, recording_lifespan
+from .recording_store import Recorder, RecordingUnavailable, RecordingLimit
 
-app = FastAPI(title="SecureGate", docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="SecureGate", docs_url=None, redoc_url=None, openapi_url=None, lifespan=recording_lifespan)
 app.include_router(console_router)
 app.include_router(groups_router)
 app.include_router(account_router)
+app.include_router(recordings_router)
 
 def source(request):
     return request.client.host if request.client else "unknown"
@@ -252,6 +256,7 @@ async def terminal(ws: WebSocket):
         return
     ticket_id, session_id, user_id, vm = reserved
     outcome = "success"
+    recorder = Recorder(ticket_id) if settings.recording_enabled else None
     def check():
         with SessionLocal() as db:
             session = db.get(AuthSession, session_id)
@@ -264,10 +269,23 @@ async def terminal(ws: WebSocket):
             return True
     try:
         await ws.accept()
-        await bridge(ws, vm, lambda: asyncio.to_thread(check))
+        if recorder:
+            await bridge(ws, vm, lambda: asyncio.to_thread(check), recorder)
+        else:
+            await bridge(ws, vm, lambda: asyncio.to_thread(check))
     except asyncio.CancelledError:
         outcome = "cancelled"
         raise
+    except WebSocketDisconnect:
+        outcome = "success"
+    except RecordingLimit:
+        outcome = "recording_limit"
+        with suppress(Exception):
+            await ws.send_json({"type": "error", "message": "Recording limit reached. Reconnect to start a new session."})
+    except RecordingUnavailable:
+        outcome = "recording_failed"
+        with suppress(Exception):
+            await ws.send_json({"type": "error", "message": "Session recording is unavailable. Connection closed."})
     except asyncssh.HostKeyNotVerifiable:
         outcome = "host_key_rejected"
         with suppress(Exception):
@@ -278,6 +296,11 @@ async def terminal(ws: WebSocket):
         with suppress(Exception):
             await ws.send_json({"type": "error", "message": "Terminal connection ended"})
     finally:
+        if recorder:
+            try:
+                await asyncio.shield(recorder.finish(outcome))
+            except Exception:
+                outcome = "recording_failed"
         def finish():
             with SessionLocal() as db:
                 db.get(TerminalTicket, ticket_id).ended_at = now()

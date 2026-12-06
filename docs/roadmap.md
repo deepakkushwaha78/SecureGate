@@ -20,4 +20,7 @@ Completed in the groups/MFA release:
 - Password changes, session token rotation, self-service session revocation, and operator MFA reset.
 - Additive Alembic migration and automated permission/security/browser tests.
 
-Deferred at the user's request: OIDC/SSO provider integration. Remaining later work: custom administrative roles, enforced-MFA policies, nested groups, session recording, automatic MFA key rotation, and high availability. A future credential provider can issue ephemeral SSH certificates without changing the bridge's credentials contract.
+Deferred at the user's request: OIDC/SSO provider integration. Remaining later work: custom administrative roles, enforced-MFA policies, nested groups, automatic MFA key rotation, and high availability. A future credential provider can issue ephemeral SSH certificates without changing the bridge's credentials contract.
+
+
+Completed in the recording release: encrypted output/resize artifacts, per-record/session storage limits, admin playback and export with audit events, manual deletion, expiry cleanup and crash/partial status. Recording is optional per deployment and does not backfill earlier sessions. External object storage, immutable retention, key rotation and input/command-level recording remain future work.

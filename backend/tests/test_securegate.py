@@ -20,7 +20,8 @@ from app.ssh import pinned_hosts, resize_message
 HEADERS = {"origin": settings.public_origin, "x-securegate-csrf": "1"}
 
 @pytest.fixture(autouse=True)
-def database():
+def database(monkeypatch):
+    monkeypatch.setattr(settings, "recording_enabled", False)
     if not settings.database_url.endswith('/securegate_test'):
         pytest.skip('Set DATABASE_URL to an isolated PostgreSQL database named securegate_test')
     Base.metadata.drop_all(engine)
@@ -523,3 +524,287 @@ def test_concurrent_mfa_login_and_security_action(client, factor_clock, monkeypa
         first=pool.submit(login_attempt);second=pool.submit(security_action)
         assert first.result(timeout=20) == 200
         assert second.result(timeout=20) == 200
+
+
+@pytest.fixture
+def recording_settings(monkeypatch, tmp_path):
+    from cryptography.fernet import Fernet
+    monkeypatch.setattr(settings, 'recording_enabled', True)
+    monkeypatch.setattr(settings, 'recording_encryption_key', Fernet.generate_key().decode())
+    monkeypatch.setattr(settings, 'recording_dir', str(tmp_path / 'recordings'))
+    monkeypatch.setattr(settings, 'recording_max_bytes', 16384)
+    monkeypatch.setattr(settings, 'recording_total_bytes', 131072)
+    monkeypatch.setattr(settings, 'recording_max_events', 100)
+
+
+def recording_ticket(client, vm):
+    token = client.post('/api/terminal/tickets', headers=HEADERS, json={'vm_id': vm}).json()['ticket']
+    reservation = reserve_ticket(token)
+    assert reservation
+    return reservation[0]
+
+
+def save_test_recording(client, vm, output=b'hello recorded terminal\r\n'):
+    from app.recording_store import Recorder
+    ticket_id = recording_ticket(client, vm)
+    async def save():
+        recorder = Recorder(ticket_id)
+        await recorder.start()
+        await recorder.output(output)
+        await recorder.resize(120, 35)
+        await recorder.finish('success')
+    asyncio.run(save())
+    with SessionLocal() as db:
+        db.get(TerminalTicket, ticket_id).ended_at = now(); db.commit()
+    return ticket_id
+
+
+def test_recording_encrypted_roundtrip_audit_and_permissions(client, vm, recording_settings):
+    import base64
+    from app.models import SessionRecording
+    from app.recording_store import path_for
+    ticket_id = save_test_recording(client, vm, b'PRIVATE-TERMINAL-OUTPUT\r\n\x1b[31mred\x1b[0m')
+    with SessionLocal() as db:
+        row = db.get(SessionRecording, ticket_id)
+        path = path_for(row.file_key)
+        assert b'PRIVATE-TERMINAL-OUTPUT' not in path.read_bytes()
+        assert path.stat().st_mode & 0o777 == 0o600
+        assert row.status == 'ready' and row.event_count == 2
+    response = client.get(f'/api/admin/recordings/{ticket_id}')
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert base64.b64decode(data['events'][0][2]).startswith(b'PRIVATE-TERMINAL-OUTPUT')
+    assert data['events'][1][1:] == ['r', [120, 35]]
+    assert data['duration'] >= data['events'][-1][0]
+    assert data['recorded'] == 'terminal-output-and-resizes'
+    assert 'no-store' in response.headers['cache-control']
+    download = client.get(f'/api/admin/recordings/{ticket_id}/download')
+    assert download.status_code == 200 and 'attachment' in download.headers['content-disposition']
+    assert client.get('/api/admin/sessions').json()['items'][0]['recording_status'] == 'ready'
+    assert client.get('/api/admin/audit?q=recording.view').json()['total'] == 1
+    assert client.get('/api/admin/audit?q=recording.download').json()['total'] == 1
+    login(client, 'alice')
+    for suffix in ('', '/download'):
+        assert client.get(f'/api/admin/recordings/{ticket_id}{suffix}').status_code == 403
+    assert client.delete(f'/api/admin/recordings/{ticket_id}', headers=HEADERS).status_code == 403
+
+
+def test_recording_rejects_tampered_ciphertext_and_wrong_key(client, vm, recording_settings, monkeypatch):
+    from app.models import SessionRecording
+    from app.recording_store import path_for
+    from cryptography.fernet import Fernet
+    ticket_id = save_test_recording(client, vm)
+    original_key = settings.recording_encryption_key
+    monkeypatch.setattr(settings, 'recording_encryption_key', Fernet.generate_key().decode())
+    assert client.get(f'/api/admin/recordings/{ticket_id}').status_code == 409
+    monkeypatch.setattr(settings, 'recording_encryption_key', original_key)
+    with SessionLocal() as db:
+        path = path_for(db.get(SessionRecording, ticket_id).file_key)
+        raw = path.read_bytes()
+        path.write_bytes(raw[:-20])
+    assert client.get(f'/api/admin/recordings/{ticket_id}').status_code == 409
+
+
+def test_recording_quota_reservations_and_size_limit(client, vm, recording_settings, monkeypatch):
+    from app.recording_store import Recorder, RecordingUnavailable, RecordingLimit
+    monkeypatch.setattr(settings, 'recording_total_bytes', 16384)
+    first_id = recording_ticket(client, vm)
+    second_id = recording_ticket(client, vm)
+    async def check():
+        first = Recorder(first_id)
+        await first.start()
+        with pytest.raises(RecordingUnavailable):
+            await Recorder(second_id).start()
+        with pytest.raises(RecordingLimit):
+            await first.output(b'X' * 20000)
+        await first.finish('recording_limit')
+    asyncio.run(check())
+    response = client.get(f'/api/admin/recordings/{first_id}')
+    assert response.status_code == 200
+    assert response.json()['status'] == 'truncated' and response.json()['partial']
+
+
+def test_recording_delete_and_expiration_preserve_audit_metadata(client, vm, recording_settings):
+    from app.models import SessionRecording
+    from app.recording_store import path_for, cleanup
+    ticket_id = save_test_recording(client, vm)
+    with SessionLocal() as db:
+        path = path_for(db.get(SessionRecording, ticket_id).file_key)
+    assert client.delete(f'/api/admin/recordings/{ticket_id}', headers=HEADERS).status_code == 204
+    assert not path.exists()
+    assert client.get(f'/api/admin/recordings/{ticket_id}').status_code == 410
+    assert client.get('/api/admin/audit?q=recording.delete').json()['total'] == 1
+    second = save_test_recording(client, vm)
+    with SessionLocal() as db:
+        row = db.get(SessionRecording, second)
+        row.expires_at = now() - timedelta(seconds=1)
+        expired_path = path_for(row.file_key)
+        db.commit()
+    assert client.get(f'/api/admin/recordings/{second}').status_code == 410
+    cleanup()
+    assert not expired_path.exists()
+    with SessionLocal() as db:
+        assert db.get(SessionRecording, second).status == 'expired'
+        assert db.get(TerminalTicket, second) is not None
+
+
+def test_recording_event_sequence_prevents_reorder_even_with_changed_digest(client, vm, recording_settings):
+    import hashlib
+    from app.models import SessionRecording
+    from app.recording_store import path_for
+    ticket_id = save_test_recording(client, vm)
+    with SessionLocal() as db:
+        row = db.get(SessionRecording, ticket_id)
+        path = path_for(row.file_key)
+        lines = path.read_bytes().splitlines(keepends=True)
+        lines[1], lines[2] = lines[2], lines[1]
+        raw = b''.join(lines)
+        path.write_bytes(raw)
+        row.sha256 = hashlib.sha256(raw).hexdigest()
+        db.commit()
+    assert client.get(f'/api/admin/recordings/{ticket_id}').status_code == 409
+
+
+def test_recording_crash_metadata_and_orphan_cleanup(client, vm, recording_settings):
+    import os, time
+    from app.models import SessionRecording
+    from app.recording_store import Recorder, path_for, directory, cleanup
+    ticket_id = recording_ticket(client, vm)
+    async def crash():
+        recorder = Recorder(ticket_id)
+        await recorder.start(); await recorder.output(b'partial output')
+        recorder.file.close()  # Simulate process exit without finalization.
+    asyncio.run(crash())
+    with SessionLocal() as db:
+        db.get(TerminalTicket, ticket_id).lease_until = now() - timedelta(minutes=3)
+        db.commit()
+    orphan = directory() / ('a' * 32 + '.sgrec')
+    orphan.write_bytes(b'orphan ciphertext')
+    os.utime(orphan, (time.time() - 7200, time.time() - 7200))
+    cleanup()
+    assert not orphan.exists()
+    with SessionLocal() as db:
+        row = db.get(SessionRecording, ticket_id)
+        assert row.status == 'interrupted' and row.reserved_bytes == settings.recording_max_bytes
+    response = client.get(f'/api/admin/recordings/{ticket_id}')
+    assert response.status_code == 200 and response.json()['partial']
+
+
+def test_recording_io_failure_fails_closed_and_keeps_cleanup(client, vm, recording_settings):
+    from app.recording_store import Recorder, RecordingUnavailable
+    from app.models import SessionRecording
+    ticket_id = recording_ticket(client, vm)
+    async def fail():
+        recorder = Recorder(ticket_id)
+        await recorder.start()
+        with patch.object(recorder, '_write', side_effect=OSError('simulated disk failure')):
+            with pytest.raises(RecordingUnavailable):
+                await recorder.output(b'cannot persist')
+        await recorder.finish('recording_failed')
+        assert recorder.file is None
+    asyncio.run(fail())
+    with SessionLocal() as db:
+        assert db.get(SessionRecording, ticket_id).status == 'failed'
+    assert client.get(f'/api/admin/recordings/{ticket_id}').status_code == 409
+
+
+def test_real_ssh_output_and_resizes_are_recorded_but_raw_input_is_not(client, vm, recording_settings):
+    import base64
+    from app.ssh import bridge
+    from app.credentials import SSHCredential
+    from app.recording_store import Recorder
+    ticket_id = recording_ticket(client, vm)
+    connections = set()
+    class Server(asyncssh.SSHServer):
+        def connection_made(self, conn): self.conn=conn;connections.add(conn)
+        def connection_lost(self, exc): connections.discard(self.conn)
+        def begin_auth(self, username): return False
+    class Socket:
+        def __init__(self): self.ready=asyncio.Event();self.count=0;self.recording_announced=False
+        async def receive(self):
+            self.count+=1
+            if self.count==1:return {'type':'websocket.receive','text':'{"type":"resize","cols":80,"rows":24}'}
+            if self.count==2:return {'type':'websocket.receive','bytes':b'RAW-INPUT-ONLY-NOT-STORED\n'}
+            await self.ready.wait()
+            return {'type':'websocket.disconnect'}
+        async def send_json(self, data):self.recording_announced=data.get('type')=='recording'
+        async def send_bytes(self, data):self.ready.set()
+    async def run():
+        key=asyncssh.generate_private_key('ssh-ed25519')
+        async def process(session):
+            session.stdout.write(b'\x1b[32mRECORDED-SSH\x1b[0m\r\n')
+            while True:
+                try:
+                    await session.stdin.read()
+                    break
+                except asyncssh.TerminalSizeChanged:
+                    continue
+        async with asyncssh.listen('127.0.0.1',0,server_factory=Server,rdns_lookup=False,gss_host='localhost',
+                                   server_host_keys=[key],process_factory=process,line_editor=False,encoding=None) as server:
+            machine=SimpleNamespace(ip_address='127.0.0.1',port=server.get_port(),username='test',credential_ref='test',
+                host_key_pem=key.export_public_key().decode(),host_key_type=key.get_algorithm(),host_key_fingerprint=key.get_fingerprint())
+            async def credential(_, ref):return SSHCredential([],[])
+            async def check():return True
+            recorder=Recorder(ticket_id);socket=Socket()
+            with patch('app.ssh.OpenBaoStaticKeyProvider.get',credential):
+                await asyncio.wait_for(bridge(socket,machine,check,recorder),10)
+            await recorder.finish('success')
+            assert socket.recording_announced
+            await asyncio.sleep(0.05)
+            assert not connections
+    asyncio.run(run())
+    data=client.get(f'/api/admin/recordings/{ticket_id}').json()
+    captured=b''.join(base64.b64decode(event[2]) for event in data['events'] if event[1]=='o')
+    assert b'RECORDED-SSH' in captured and b'RAW-INPUT-ONLY-NOT-STORED' not in captured
+    assert any(event[1:] == ['r',[80,24]] for event in data['events'])
+
+
+def test_recording_missing_key_does_not_open_a_file(client, vm, recording_settings, monkeypatch):
+    from app.recording_store import Recorder, RecordingUnavailable
+    from app.models import SessionRecording
+    ticket_id=recording_ticket(client,vm)
+    monkeypatch.setattr(settings,'recording_encryption_key','')
+    with pytest.raises(RecordingUnavailable):asyncio.run(Recorder(ticket_id).start())
+    with SessionLocal() as db:assert db.get(SessionRecording,ticket_id) is None
+
+
+def test_storage_quota_is_atomic_across_concurrent_sessions(client, vm, recording_settings, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from app.recording_store import Recorder, RecordingUnavailable
+    monkeypatch.setattr(settings,'recording_total_bytes',settings.recording_max_bytes)
+    tickets=[recording_ticket(client,vm),recording_ticket(client,vm)]
+    barrier=__import__('threading').Barrier(2)
+    def attempt(ticket):
+        recorder=Recorder(ticket)
+        barrier.wait(timeout=10)
+        try:asyncio.run(recorder.start());return recorder
+        except RecordingUnavailable:return None
+    with ThreadPoolExecutor(max_workers=2) as pool:results=list(pool.map(attempt,tickets))
+    assert sum(item is not None for item in results)==1
+    for item in results:
+        if item:asyncio.run(item.finish('success'))
+
+
+def test_cancelled_output_finishes_disk_write_before_finalization(client, vm, recording_settings):
+    import threading, base64
+    from app.recording_store import Recorder
+    ticket_id=recording_ticket(client,vm)
+    async def run():
+        recorder=Recorder(ticket_id);await recorder.start()
+        entered=threading.Event();release=threading.Event()
+        original=recorder._append
+        def slow(kind,data):
+            entered.set();assert release.wait(timeout=5);return original(kind,data)
+        with patch.object(recorder,'_append',slow):
+            writing=asyncio.create_task(recorder.output(b'final output before disconnect'))
+            await asyncio.to_thread(entered.wait,2)
+            writing.cancel()
+            finishing=asyncio.create_task(recorder.finish('success'))
+            await asyncio.sleep(.05)
+            assert not finishing.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):await writing
+            await finishing
+    asyncio.run(run())
+    data=client.get(f'/api/admin/recordings/{ticket_id}').json()
+    assert base64.b64decode(data['events'][0][2])==b'final output before disconnect'

@@ -31,12 +31,13 @@ The console includes:
 - Groups, memberships, per-machine group grants, and grants to entire environments.
 - Authenticator-app MFA, one-use recovery codes, password changes, and self-service browser session revocation.
 - Terminal session history and administrative termination.
+- Optional encrypted session recordings with admin replay, export, deletion and retention limits.
 - Searchable audit history with outcome filters, event details, and CSV export of the displayed page.
 - Read-only security policies, responsive navigation, and a browser SSH terminal that stays open while navigating.
 
 Register a machine from **Machines → Register machine**. Supply the credential reference already provisioned in OpenBao, and independently verify and approve its public host key and fingerprint. Private-key provisioning remains a vault administrator operation; the backend's vault policy remains read-only.
 
-This console does not establish production readiness by itself. SSO, session recording, high availability, and production secret/TLS operations remain separate work.
+This console does not establish production readiness by itself. SSO, high availability, and production secret/TLS operations remain separate work.
 
 ## Development checks
 
@@ -54,5 +55,7 @@ DATABASE_URL=postgresql+psycopg://securegate:test-only@localhost:54329/securegat
 Tests refuse to run destructive fixtures unless the database name is `securegate_test`. Tests cover authorization, CSRF, logout, ticket expiry/reuse, concurrency limits, rate limits, WebSocket origin checks and cleanup, SSH transport, host-key rejection, inherited group permissions, MFA replay rejection, recovery codes, and account-session security. A live EC2/OpenBao end-to-end validation remains required before using this outside local development.
 
 See [groups and MFA](docs/groups-and-mfa.md) for enrollment, access inheritance, encryption-key backup, and operator recovery.
+
+See [session recording](docs/session-recording.md) for capture scope, encrypted storage, retention, limits and replay.
 
 See [architecture](docs/architecture.md), [threat model](docs/threat-model.md), and [remaining work](docs/roadmap.md).

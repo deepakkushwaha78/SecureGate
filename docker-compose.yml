@@ -22,6 +22,7 @@ services:
     restart: unless-stopped
   backend:
     build: ./backend
+    volumes: [recording-data:/var/lib/securegate/recordings]
     env_file: .env
     environment:
       DATABASE_URL: postgresql+psycopg://securegate:${POSTGRES_PASSWORD}@postgres/securegate
@@ -43,3 +44,4 @@ services:
 volumes:
   postgres-data:
   bao-data:
+  recording-data:

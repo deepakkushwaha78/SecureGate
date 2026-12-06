@@ -8,7 +8,7 @@ from sqlalchemy import select, func, or_, update
 from .audit import audit
 from .config import settings
 from .db import get_db, now
-from .models import User, VM, VMAccess, AuthSession, AuditEvent, TerminalTicket
+from .models import User, VM, VMAccess, AuthSession, AuditEvent, TerminalTicket, SessionRecording
 from .security import admin
 
 router = APIRouter(prefix="/api/admin", dependencies=[Depends(admin)])
@@ -44,7 +44,8 @@ def overview(db=Depends(get_db)):
         "security": {"session_hours": settings.session_hours, "session_idle_minutes": settings.session_idle_minutes,
             "terminal_idle_seconds": settings.terminal_idle_seconds, "terminal_max_seconds": settings.terminal_max_seconds,
             "terminal_concurrency": settings.terminal_concurrency, "secure_cookies": settings.cookie_secure,
-            "ticket_ttl_seconds": 30},
+            "ticket_ttl_seconds": 30, "recording_enabled": settings.recording_enabled,
+            "recording_retention_days": settings.recording_retention_days},
     }
 
 
@@ -165,10 +166,21 @@ def sessions(offset: int = Query(0, ge=0), limit: int = Query(15, ge=1, le=100),
     query = select(TerminalTicket, User.username, VM.hostname).select_from(TerminalTicket).join(AuthSession, AuthSession.id == TerminalTicket.session_id).join(User, User.id == AuthSession.user_id).join(VM, VM.id == TerminalTicket.vm_id).where(TerminalTicket.consumed_at.is_not(None), TerminalTicket.lease_until.is_not(None))
     total = db.scalar(select(func.count()).select_from(query.subquery()))
     rows = db.execute(query.order_by(TerminalTicket.consumed_at.desc(), TerminalTicket.id.desc()).offset(offset).limit(limit))
+    results = list(rows)
+    ids = [ticket.id for ticket, _, _ in results]
+    recordings = {row.ticket_id: row for row in db.scalars(select(SessionRecording).where(SessionRecording.ticket_id.in_(ids)))} if ids else {}
+    def recording_info(ticket_id):
+        row = recordings.get(ticket_id)
+        if not row:
+            return {"recording_status": "not_recorded"}
+        status = "expired" if row.expires_at <= now() and row.status != "deleted" else row.status
+        return {"recording_status": status, "recording_duration": row.duration_ms / 1000,
+                "recording_expires_at": row.expires_at}
     return {"total": total, "items": [{"id": ticket.id, "username": username, "hostname": hostname,
         "started_at": ticket.consumed_at, "ended_at": ticket.ended_at,
-        "status": "active" if not ticket.ended_at and ticket.lease_until > now() else "ended" if ticket.ended_at else "expired"}
-        for ticket, username, hostname in rows]}
+        "status": "active" if not ticket.ended_at and ticket.lease_until > now() else "ended" if ticket.ended_at else "expired",
+        **recording_info(ticket.id)} for ticket, username, hostname in results]}
+
 
 
 @router.post("/sessions/{ticket_id}/terminate", status_code=204)

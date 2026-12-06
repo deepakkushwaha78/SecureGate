@@ -312,6 +312,13 @@ export function time(value: string | null | undefined) {
     : "—";
 }
 const eventLabels: Record<string, string> = {
+  "recording.start": "Session recording started",
+  "recording.finish": "Session recording saved",
+  "recording.view": "Session recording viewed",
+  "recording.download": "Session recording exported",
+  "recording.delete": "Session recording deleted",
+  "recording.retention": "Expired recordings removed",
+
   "group.create": "Group created",
   "group.update": "Group updated",
   "group.member.add": "Group member added",

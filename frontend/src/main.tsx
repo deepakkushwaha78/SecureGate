@@ -7,7 +7,13 @@ import React, {
   type FormEvent,
 } from "react";
 import { createRoot } from "react-dom/client";
-import { api, type Overview, type User, type VM } from "./api";
+import {
+  api,
+  type Overview,
+  type User,
+  type VM,
+  type TerminalPolicy,
+} from "./api";
 import { useResource } from "./hooks";
 import { Alert, Badge, Icon, Loading, Modal } from "./components/ui";
 import { MachineForm, UserForm, GrantForm } from "./features/Forms";
@@ -290,6 +296,10 @@ function Workspace({
     user.role === "admin" ? "/admin/overview" : null,
     revision,
   );
+  const terminalPolicy = useResource<TerminalPolicy>(
+    "/terminal/policy",
+    revision,
+  );
   const health = useResource<{ status: string }>("/health", revision);
   const go = useCallback((page: ConsolePage) => {
     setView(page);
@@ -324,6 +334,12 @@ function Workspace({
     setRevision((value) => value + 1);
   };
   function connect(vm: VM) {
+    if (!terminalPolicy.data || terminalPolicy.error) {
+      setToast(
+        "Could not load the terminal recording policy. Refresh and try again.",
+      );
+      return;
+    }
     if (machine && machine.id !== vm.id) {
       setSwitchTo(vm);
       return;
@@ -524,6 +540,17 @@ function Workspace({
         </header>
         <main className={`content view-${view}`}>
           <Alert>{summary.error}</Alert>
+          {terminalPolicy.data?.recording_enabled && (
+            <div className="notice recording-notice">
+              <Icon name="audit" size={17} />
+              <span>
+                <strong>Terminal sessions are recorded.</strong> Administrators
+                can replay output. Recordings are retained for{" "}
+                {terminalPolicy.data.retention_days} days. Sensitive information
+                printed in the terminal may be included.
+              </span>
+            </div>
+          )}
           {view === "overview" && (
             <OverviewPage {...props} summary={summary.data} />
           )}

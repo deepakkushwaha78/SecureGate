@@ -26,7 +26,7 @@ def resize_message(text):
         raise ValueError("Invalid terminal size")
     return cols, rows
 
-async def bridge(ws, vm, check_session):
+async def bridge(ws, vm, check_session, recorder=None):
     credential = await OpenBaoStaticKeyProvider().get(vm.credential_ref)
     tasks = []
     try:
@@ -35,6 +35,9 @@ async def bridge(ws, vm, check_session):
                 known_hosts=pinned_hosts(vm), agent_path=None, config=None,
                 login_timeout=15, connect_timeout=15) as conn:
             async with conn.create_process(term_type="xterm-256color", term_size=(100, 30), encoding=None) as process:
+                if recorder:
+                    await recorder.start()
+                    await ws.send_json({"type": "recording", "active": True, "retention_days": settings.recording_retention_days})
                 last_activity = time.monotonic()
                 async def incoming():
                     nonlocal last_activity
@@ -55,9 +58,13 @@ async def bridge(ws, vm, check_session):
                                 raise ValueError("Control frame too large")
                             size = resize_message(text)
                             if size:
+                                if recorder:
+                                    await recorder.resize(*size)
                                 process.change_terminal_size(*size)
                 async def outgoing():
                     while chunk := await process.stdout.read(32768):
+                        if recorder:
+                            await recorder.output(chunk)
                         await ws.send_bytes(chunk)
                 async def monitor():
                     started = time.monotonic()
