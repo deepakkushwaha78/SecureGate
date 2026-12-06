@@ -1,0 +1,20 @@
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*init*.json
+node_modules/
+dist/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+*.egg-info/
+.agents/
+.aws/
+.codex/
+
+# Local OpenBao recovery material and provisioning state
+.local/
