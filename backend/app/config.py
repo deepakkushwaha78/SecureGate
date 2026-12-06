@@ -14,6 +14,9 @@ class Settings(BaseSettings):
     bao_addr: str = "http://openbao:8200"
     bao_role_id: str = ""
     bao_secret_id: str = ""
+    rdp_enabled: bool = False
+    guacd_host: str = "guacd"
+    guacd_port: int = Field(default=4822, ge=1, le=65535)
 
     mfa_encryption_key: str = ""
     recording_enabled: bool = False

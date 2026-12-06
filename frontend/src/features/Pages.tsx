@@ -187,7 +187,7 @@ export function MachinesPage(props: Props) {
                     <td>
                       <div className="entity">
                         <span className="machine-icon">
-                          <Icon name="machines" />
+                          <Icon name={vm.protocol === "rdp" ? "desktop" : "machines"} />
                         </span>
                         <div>
                           <strong>{vm.hostname}</strong>
@@ -202,7 +202,7 @@ export function MachinesPage(props: Props) {
                     </td>
                     <td>
                       <code>{vm.username}</code>
-                      <small className="subline">SSH · Port {vm.port}</small>
+                      <small className="subline">{vm.protocol === "rdp" ? "Windows · RDP" : "SSH"} · Port {vm.port}</small>
                     </td>
                     <td>
                       <Badge tone={vm.is_active ? "green" : "neutral"}>
@@ -382,7 +382,7 @@ export function UsersPage({ revision, addUser, confirm, user }: Props) {
                             confirm({
                               title: `${person.is_active ? "Disable" : "Enable"} ${person.username}?`,
                               description: person.is_active
-                                ? "All browser sessions will be revoked. Active terminals will close within about five seconds."
+                                ? "All browser sessions will be revoked. Active remote connections will close within about five seconds."
                                 : "This user can sign in again. Existing machine assignments will apply.",
                               label: person.is_active
                                 ? "Disable user"
@@ -536,7 +536,7 @@ export function SessionsPage({ revision, confirm }: Props) {
   return (
     <>
       <Heading
-        title="Terminal sessions"
+        title="Remote sessions"
         description="Monitor connections and end active access when needed."
       />
       <section className="panel">
@@ -571,7 +571,7 @@ export function SessionsPage({ revision, confirm }: Props) {
                       </span>
                     </td>
                     <td>{row.username}</td>
-                    <td>{row.hostname}</td>
+                    <td>{row.hostname}<small className="subline">{row.protocol === "rdp" ? "Windows · RDP" : "SSH"}</small></td>
                     <td className="muted">{time(row.started_at)}</td>
                     <td>
                       <Badge
@@ -599,7 +599,7 @@ export function SessionsPage({ revision, confirm }: Props) {
                                 confirm({
                                   title: "Delete this recording?",
                                   description:
-                                    "This permanently removes the terminal output. Session and audit metadata are retained.",
+                                    "This permanently removes the recorded output. Session and audit metadata are retained.",
                                   label: "Delete recording",
                                   path: `/admin/recordings/${row.id}`,
                                   method: "DELETE",
@@ -626,12 +626,12 @@ export function SessionsPage({ revision, confirm }: Props) {
                           onClick={() =>
                             confirm({
                               title: `End session #${row.id}?`,
-                              description: `The terminal for ${row.username} on ${row.hostname} will close within about five seconds.`,
+                              description: `Remote access for ${row.username} on ${row.hostname} will close within about five seconds.`,
                               label: "End session",
                               path: `/admin/sessions/${row.id}/terminate`,
                               method: "POST",
                               message:
-                                "Termination requested. The terminal will close within about five seconds.",
+                                "Termination requested. Remote access will close within about five seconds.",
                             })
                           }
                         >
@@ -649,8 +649,8 @@ export function SessionsPage({ revision, confirm }: Props) {
             </table>
           </div>
         ) : (
-          <Empty title="No terminal sessions yet">
-            Open a machine terminal to start a connection.
+          <Empty title="No remote sessions yet">
+            Connect to a machine to start an SSH or Windows desktop session.
           </Empty>
         )}
         <Pager total={data?.total ?? 0} page={page} setPage={setPage} />
@@ -823,7 +823,7 @@ export function SettingsPage({ summary }: { summary?: Overview }) {
         <section className="panel">
           <PanelTitle
             title="Authentication & sessions"
-            description="Limits for workspace sign-ins and terminal connections."
+            description="Limits for workspace sign-ins and remote connections."
           />
           <dl className="settings-list">
             <div>
@@ -845,7 +845,7 @@ export function SettingsPage({ summary }: { summary?: Overview }) {
               </dd>
             </div>
             <div>
-              <dt>Maximum terminal duration</dt>
+              <dt>Maximum connection duration</dt>
               <dd>
                 {settings
                   ? `${settings.terminal_max_seconds / 3600} hours`
@@ -853,7 +853,7 @@ export function SettingsPage({ summary }: { summary?: Overview }) {
               </dd>
             </div>
             <div>
-              <dt>Concurrent terminals per user</dt>
+              <dt>Concurrent connections per user</dt>
               <dd>{settings?.terminal_concurrency ?? "—"}</dd>
             </div>
             <div>
@@ -869,7 +869,7 @@ export function SettingsPage({ summary }: { summary?: Overview }) {
         <section className="panel">
           <PanelTitle
             title="Trust & credentials"
-            description="Controls applied to every terminal connection."
+            description="Controls applied to every remote connection."
           />
           <dl className="settings-list">
             <div>

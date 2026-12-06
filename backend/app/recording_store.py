@@ -102,7 +102,10 @@ async def run_io(function, *args):
 
 
 class Recorder:
-    def __init__(self, ticket_id):
+    def __init__(self, ticket_id, protocol="ssh"):
+        if protocol not in {"ssh", "rdp"}:
+            raise ValueError("Unsupported recording format")
+        self.protocol = protocol
         self.ticket_id = ticket_id
         self.file_key = uuid4().hex
         self.file = None
@@ -152,7 +155,8 @@ class Recorder:
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
                 self.file = os.fdopen(fd, "wb", buffering=0)
                 self.started_mono = time.monotonic()
-                self._write(self._token("header", {"version": 1, "width": 100, "height": 30,
+                self._write(self._token("header", {"version": 1, "width": 1280 if self.protocol == "rdp" else 100,
+                                                  "height": 720 if self.protocol == "rdp" else 30, "protocol": self.protocol,
                                                   "started_at": started_at.isoformat()}, 0))
                 audit(db, "recording.start", actor.user_id, ticket.vm_id, ticket.session_id,
                       details={"terminal_id": self.ticket_id})
@@ -251,7 +255,10 @@ def load_recording(row):
             elapsed = item["t"]
             kind, data = item["type"], item["data"]
             if sequence == 0:
-                if kind != "header" or data["version"] != 1 or data["width"] != 100 or data["height"] != 30:
+                if kind != "header" or data["version"] != 1 or data.get("protocol", "ssh") not in {"ssh", "rdp"}:
+                    raise ValueError()
+                expected = (1280, 720) if data.get("protocol") == "rdp" else (100, 30)
+                if (data["width"], data["height"]) != expected:
                     raise ValueError()
                 header = data
             elif kind == "o":
@@ -271,7 +278,9 @@ def load_recording(row):
             raise ValueError()
     except (InvalidToken, ValueError, KeyError, TypeError):
         raise RecordingUnavailable("Recording integrity check failed") from None
-    return {"session_id": row.ticket_id, "width": 100, "height": 30, "started_at": header["started_at"],
+    return {"session_id": row.ticket_id, "width": header["width"], "height": header["height"],
+        "protocol": header.get("protocol", "ssh"), "started_at": header["started_at"],
         "duration": max(row.duration_ms / 1000, elapsed), "status": row.status,
         "partial": row.status in {"truncated", "interrupted"}, "events": events,
-        "recorded": "terminal-output-and-resizes", "expires_at": row.expires_at.isoformat()}
+        "recorded": "desktop-display" if header.get("protocol") == "rdp" else "terminal-output-and-resizes",
+        "expires_at": row.expires_at.isoformat()}

@@ -258,7 +258,7 @@ export function OverviewPage({
           <div className="fleet-footnote">
             <Icon name="lock" size={13} />
             <span>Host identity is verified on every connection.</span>
-            <span>SSH · Browser terminal</span>
+            <span>SSH terminal · Windows desktop</span>
           </div>
         </section>
 
@@ -286,7 +286,7 @@ export function OverviewPage({
               <li>
                 <span>
                   <Icon name="lock" size={16} />
-                  SSH credentials
+                  Connection credentials
                 </span>
                 <strong>Server-held</strong>
               </li>

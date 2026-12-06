@@ -4,29 +4,70 @@ import { useResource, useSearch } from '../hooks';
 import { Alert, Badge, Icon, Modal } from '../components/ui';
 
 type FormProps = { close: () => void; saved: (message: string) => void };
-type MachineInput = { hostname: string; ip_address: string; port: number; username: string; environment: string; credential_ref: string; host_key_pem: string; host_key_fingerprint: string };
+type MachineInput = { hostname: string; protocol: 'ssh' | 'rdp'; ip_address: string; port: number; username: string; environment: string; credential_ref: string; host_key_pem: string; host_key_fingerprint: string; rdp_domain: string; rdp_cert_fingerprint: string };
 export function MachineForm({ vm, close, saved }: FormProps & { vm?: VM }) {
   const [step, setStep] = useState(0);
   const [approved, setApproved] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [form, setForm] = useState<MachineInput>({ hostname: vm?.hostname || '', ip_address: vm?.ip_address || '', port: vm?.port || 22, username: vm?.username || 'ubuntu', environment: vm?.environment || 'development', credential_ref: vm?.credential_ref || '', host_key_pem: vm?.host_key_pem || '', host_key_fingerprint: vm?.host_key_fingerprint || '' });
-  function field(key: keyof MachineInput, value: string) { setForm(current => ({ ...current, [key]: key === 'port' ? Number(value) : value })); }
+  const [form, setForm] = useState<MachineInput>({ hostname: vm?.hostname || '', protocol: vm?.protocol || 'ssh', ip_address: vm?.ip_address || '', port: vm?.port || 22, username: vm?.username || 'ubuntu', environment: vm?.environment || 'development', credential_ref: vm?.credential_ref || '', host_key_pem: vm?.host_key_pem || '', host_key_fingerprint: vm?.host_key_fingerprint || '', rdp_domain: vm?.rdp_domain || '', rdp_cert_fingerprint: vm?.rdp_cert_fingerprint || '' });
+  const desktop = form.protocol === 'rdp';
+  function field(key: keyof MachineInput, value: string) {
+    setForm(current => ({ ...current, [key]: key === 'port' ? Number(value) : value }));
+    if (['host_key_pem', 'host_key_fingerprint', 'rdp_cert_fingerprint', 'ip_address', 'port'].includes(key)) setApproved(false);
+  }
+  function protocol(value: 'ssh' | 'rdp') {
+    setForm(current => ({ ...current, protocol: value, port: value === 'rdp' ? 3389 : 22, username: value === 'rdp' ? 'Administrator' : 'ubuntu', host_key_pem: '', host_key_fingerprint: '', rdp_domain: '', rdp_cert_fingerprint: '' }));
+    setApproved(false);
+  }
   async function submit(event: FormEvent) {
     event.preventDefault(); setError('');
     if (step < 2) { setStep(step + 1); return; }
     if (!approved) { setError('Review and approve the host identity before saving.'); return; }
     setBusy(true);
-    try { await api(vm ? `/admin/vms/${vm.id}` : '/admin/vms', { method: vm ? 'PATCH' : 'POST', body: JSON.stringify(form) }); saved(vm ? 'Machine updated.' : 'Machine registered. You can now open a terminal.'); close(); }
-    catch (error) { setError((error as Error).message); }
+    try {
+      await api(vm ? `/admin/vms/${vm.id}` : '/admin/vms', { method: vm ? 'PATCH' : 'POST', body: JSON.stringify(form) });
+      saved(vm ? 'Machine updated.' : `Machine registered. You can now open ${desktop ? 'the Windows desktop' : 'a terminal'}.`); close();
+    } catch (error) { setError((error as Error).message); }
     finally { setBusy(false); }
   }
   return <Modal wide busy={busy} title={vm ? 'Edit machine' : 'Register a machine'} description="Add a trusted connection to your infrastructure." close={close}><form onSubmit={submit}>
     <ol className="steps">{['Connection', 'Identity & credentials', 'Review'].map((label, i) => <li key={label} className={i === step ? 'current' : i < step ? 'complete' : ''}><span>{i < step ? <Icon name="check" size={13}/> : i + 1}</span>{label}</li>)}</ol>
-    <div className="modal-body"><Alert>{error}</Alert>{step === 0 && <><h3>Where should we connect?</h3><p className="muted">The machine must accept SSH connections from this gateway.</p><div className="form-grid"><label className="span-2">Display name<input required autoFocus maxLength={253} value={form.hostname} onChange={e => field('hostname', e.target.value)} placeholder="production-web-02"/></label><label>IP address or DNS name<input required pattern="[a-zA-Z0-9.:\-]+" maxLength={253} value={form.ip_address} onChange={e => field('ip_address', e.target.value)} placeholder="203.0.113.10"/></label><label>SSH port<input required type="number" min={1} max={65535} value={form.port} onChange={e => field('port', e.target.value)}/></label><label>SSH username<input required maxLength={64} pattern="[a-zA-Z0-9_.\-]+" value={form.username} onChange={e => field('username', e.target.value)}/><small>The operating system account on this machine.</small></label><label>Environment<select value={form.environment} onChange={e => field('environment', e.target.value)}>{Array.from(new Set(['development', 'staging', 'production', ...(vm ? [vm.environment] : [])])).map(env => <option key={env}>{env}</option>)}</select></label></div></>}
-    {step === 1 && <><h3>Verify the machine’s identity</h3><p className="muted">Use a host key obtained from your cloud console or an independently verified connection.</p><label>Credential reference<input required autoFocus maxLength={128} pattern="[a-zA-Z0-9_\-]+" value={form.credential_ref} onChange={e => field('credential_ref', e.target.value)} placeholder="vm-2"/><small>The name of an SSH key already stored in your credential vault. Use <code>vm-test</code> to reuse the first VM’s key.</small></label><details className="help-details"><summary>How do I prepare a credential?</summary><p>A vault administrator stores the login key at <code>secret/securegate/ssh/&lt;reference&gt;</code> with the field <code>private_key</code>. Use that reference here. The gateway’s vault account has read-only access.</p></details><label>Public host key<textarea required rows={3} maxLength={4096} value={form.host_key_pem} onChange={e => { field('host_key_pem', e.target.value); setApproved(false); }} placeholder="ssh-ed25519 AAAAC3…"/><small>On the machine: <code>cat /etc/ssh/ssh_host_ed25519_key.pub</code></small></label><label>Approved SHA256 fingerprint<input required maxLength={128} value={form.host_key_fingerprint} onChange={e => { field('host_key_fingerprint', e.target.value); setApproved(false); }} placeholder="SHA256:…"/><small>On the machine: <code>ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256</code></small></label><label className="checkbox-label"><input type="checkbox" required checked={approved} onChange={e => setApproved(e.target.checked)}/><span>I verified this fingerprint through a trusted source.</span></label></>}
-    {step === 2 && <><div className="review-title"><span className="review-icon"><Icon name="shield" size={28}/></span><h3>Ready to register</h3><p>Review the connection before making it available.</p></div><dl className="review-list"><div><dt>Machine</dt><dd>{form.hostname}</dd></div><div><dt>Endpoint</dt><dd>{form.ip_address}:{form.port}</dd></div><div><dt>Login account</dt><dd>{form.username}</dd></div><div><dt>Environment</dt><dd><Badge>{form.environment}</Badge></dd></div><div><dt>Credential reference</dt><dd><code>{form.credential_ref}</code></dd></div><div><dt>Host fingerprint</dt><dd className="fingerprint">{form.host_key_fingerprint}</dd></div></dl><div className="notice"><Icon name="info"/><span>Administrators have access automatically. Grant other users access from the Access control page. Registration does not test network reachability.</span></div></>}
-    </div><div className="modal-footer"><button type="button" disabled={busy} onClick={() => step ? setStep(step - 1) : close()}>{step ? 'Back' : 'Cancel'}</button><span>Step {step + 1} of 3</span><button className="primary" disabled={busy}>{busy ? 'Saving…' : step < 2 ? 'Continue' : vm ? 'Save changes' : 'Register machine'}<Icon name={step < 2 ? 'arrow' : 'check'} size={16}/></button></div>
+    <div className="modal-body"><Alert>{error}</Alert>
+      {step === 0 && <>
+        <h3>Where should we connect?</h3>
+        <p className="muted">Connect to a command line with SSH or a Windows desktop with RDP.</p>
+        <div className="form-grid">
+          <label className="span-2">Connection type<select disabled={!!vm} value={form.protocol} onChange={e => protocol(e.target.value as 'ssh' | 'rdp')}><option value="ssh">SSH · Linux or other SSH server</option><option value="rdp">RDP · Windows desktop</option></select>{vm && <small>Register a separate machine to change the connection type.</small>}</label>
+          <label className="span-2">Display name<input required autoFocus maxLength={253} value={form.hostname} onChange={e => field('hostname', e.target.value)} placeholder={desktop ? 'windows-prod-01' : 'production-web-02'}/></label>
+          <label>IP address or DNS name<input required pattern="[a-zA-Z0-9.:\-]+" maxLength={253} value={form.ip_address} onChange={e => field('ip_address', e.target.value)} placeholder="203.0.113.10"/></label>
+          <label>{desktop ? 'RDP' : 'SSH'} port<input required type="number" min={1} max={65535} value={form.port} onChange={e => field('port', e.target.value)}/></label>
+          <label>{desktop ? 'Windows' : 'SSH'} username<input required maxLength={64} pattern="[a-zA-Z0-9_.@\-]+" value={form.username} onChange={e => field('username', e.target.value)}/><small>The operating system account on this machine.</small></label>
+          <label>Environment<select value={form.environment} onChange={e => field('environment', e.target.value)}>{Array.from(new Set(['development', 'staging', 'production', ...(vm ? [vm.environment] : [])])).map(env => <option key={env}>{env}</option>)}</select></label>
+          {desktop && <label className="span-2">Windows domain (optional)<input maxLength={253} pattern="[a-zA-Z0-9_.\-]*" value={form.rdp_domain} onChange={e => field('rdp_domain', e.target.value)} placeholder="Leave blank for a local Windows account"/></label>}
+        </div>
+      </>}
+      {step === 1 && <>
+        <h3>Verify the machine’s identity</h3>
+        <p className="muted">Obtain the {desktop ? 'RDP certificate fingerprint' : 'SSH host key'} through a trusted console or an independently verified connection.</p>
+        <label>Credential reference<input required autoFocus maxLength={128} pattern="[a-zA-Z0-9_\-]+" value={form.credential_ref} onChange={e => field('credential_ref', e.target.value)} placeholder={desktop ? 'windows-prod-01' : 'vm-2'}/><small>The name of a {desktop ? 'Windows password' : 'login key'} already stored in your credential vault.</small></label>
+        <details className="help-details"><summary>How do I prepare a credential?</summary><p>A vault administrator stores the {desktop ? 'password' : 'login key'} at <code>secret/securegate/{desktop ? 'rdp' : 'ssh'}/&lt;reference&gt;</code> with the field <code>{desktop ? 'password' : 'private_key'}</code>. Only the reference is saved here.</p></details>
+        {desktop ? <>
+          <label>Approved RDP certificate SHA256 fingerprint<input required maxLength={128} value={form.rdp_cert_fingerprint} onChange={e => field('rdp_cert_fingerprint', e.target.value)} placeholder="64 hexadecimal digits, with or without colons"/><small>Use the SHA256 hash of the certificate bound to the RDP listener. The Windows SHA1 Thumbprint is different.</small></label>
+          <div className="notice"><Icon name="shield"/><span>Network Level Authentication and certificate pinning are required. Clipboard and file transfer are disabled.</span></div>
+        </> : <>
+          <label>Public host key<textarea required rows={3} maxLength={4096} value={form.host_key_pem} onChange={e => field('host_key_pem', e.target.value)} placeholder="ssh-ed25519 AAAAC3…"/><small>On the machine: <code>cat /etc/ssh/ssh_host_ed25519_key.pub</code></small></label>
+          <label>Approved SHA256 fingerprint<input required maxLength={128} value={form.host_key_fingerprint} onChange={e => field('host_key_fingerprint', e.target.value)} placeholder="SHA256:…"/><small>On the machine: <code>ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256</code></small></label>
+        </>}
+        <label className="checkbox-label"><input type="checkbox" required checked={approved} onChange={e => setApproved(e.target.checked)}/><span>I verified this fingerprint through a trusted source.</span></label>
+      </>}
+      {step === 2 && <>
+        <div className="review-title"><span className="review-icon"><Icon name={desktop ? 'desktop' : 'shield'} size={28}/></span><h3>Ready to register</h3><p>Review the connection before making it available.</p></div>
+        <dl className="review-list"><div><dt>Machine</dt><dd>{form.hostname}</dd></div><div><dt>Connection</dt><dd>{desktop ? 'Windows desktop · RDP' : 'SSH terminal'}</dd></div><div><dt>Endpoint</dt><dd>{form.ip_address}:{form.port}</dd></div><div><dt>Login account</dt><dd>{form.rdp_domain ? `${form.rdp_domain}\\` : ''}{form.username}</dd></div><div><dt>Environment</dt><dd><Badge>{form.environment}</Badge></dd></div><div><dt>Credential reference</dt><dd><code>{form.credential_ref}</code></dd></div><div><dt>{desktop ? 'Certificate SHA256' : 'Host fingerprint'}</dt><dd className="fingerprint">{desktop ? form.rdp_cert_fingerprint : form.host_key_fingerprint}</dd></div></dl>
+        <div className="notice"><Icon name="info"/><span>Administrators have access automatically. Grant other users access from Access control or Groups. Registration does not test network reachability.</span></div>
+      </>}
+    </div>
+    <div className="modal-footer"><button type="button" disabled={busy} onClick={() => step ? setStep(step - 1) : close()}>{step ? 'Back' : 'Cancel'}</button><span>Step {step + 1} of 3</span><button className="primary" disabled={busy}>{busy ? 'Saving…' : step < 2 ? 'Continue' : vm ? 'Save changes' : 'Register machine'}<Icon name={step < 2 ? 'arrow' : 'check'} size={16}/></button></div>
   </form></Modal>;
 }
 

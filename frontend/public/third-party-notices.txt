@@ -1,0 +1,12 @@
+Windows browser access uses Apache Guacamole JavaScript client code, version 1.6.0,
+distributed through the guacamole-common-js npm package maintained by tophcodes.
+
+Apache Guacamole
+Copyright The Apache Software Foundation
+https://guacamole.apache.org/
+https://github.com/tophcodes/guacamole-common-js
+
+The bundled license and additional component notices are available at:
+/licenses/guacamole-common-js-LICENSE.txt
+
+This attribution does not imply endorsement of SecureGate by Apache.

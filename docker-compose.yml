@@ -26,9 +26,22 @@ services:
     env_file: .env
     environment:
       DATABASE_URL: postgresql+psycopg://securegate:${POSTGRES_PASSWORD}@postgres/securegate
+      RDP_ENABLED: ${RDP_ENABLED:-true}
+    networks: [default, rdp-control]
     depends_on:
       postgres: {condition: service_healthy}
       openbao: {condition: service_started}
+    restart: unless-stopped
+  guacd:
+    image: guacamole/guacd:1.6.0
+    environment:
+      LOG_LEVEL: warning
+    networks: [rdp-control, rdp-egress]
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    init: true
+    pids_limit: 128
+    mem_limit: 512m
     restart: unless-stopped
   frontend:
     build: ./frontend
@@ -45,3 +58,7 @@ volumes:
   postgres-data:
   bao-data:
   recording-data:
+networks:
+  rdp-control:
+    internal: true
+  rdp-egress:

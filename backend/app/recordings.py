@@ -42,7 +42,8 @@ async def recording_lifespan(app):
 @router.get("/api/terminal/policy")
 def policy(who=Depends(identity)):
     return {"recording_enabled": settings.recording_enabled,
-            "retention_days": settings.recording_retention_days, "capture": "terminal output and resizes"}
+            "retention_days": settings.recording_retention_days, "capture": "terminal output or desktop display; no input events",
+            "rdp_enabled": settings.rdp_enabled}
 
 
 def find(db, session_id):

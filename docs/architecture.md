@@ -2,6 +2,15 @@
 
 Browser → Nginx HTTPS/WSS → FastAPI → PostgreSQL, OpenBao, target SSH.
 
+Windows uses Browser → Nginx WSS → FastAPI → internal guacd → target RDP/NLA.
+Machine and ticket protocols are explicit. RDP shares account authentication,
+group authorization, concurrency limits, lease renewal and termination. The
+backend owns the Guacamole handshake, retrieves only the vault password and
+pins the independently approved RDP certificate SHA256 fingerprint. Only bounded
+input instructions reach guacd; credentials and connection IDs are never sent
+to the browser. Both desktop and terminal outputs use encrypted recording
+artifacts, with an authenticated format in their header. See the Windows guide.
+
 PostgreSQL owns users, hashed opaque sessions, VM inventory, assignments, audit records, login-attempt counters, and hashed one-use terminal tickets. A ticket expires after 30 seconds. Its active lease expires if the backend crashes; active connections renew their lease every five seconds. Row locks serialize per-user connection admission across workers.
 
 Cookie sessions have absolute and idle expiry. Mutations require a same-origin request and custom CSRF header. The WebSocket requires the configured Origin and an unused ticket; access is checked again during connection admission and throughout the session.

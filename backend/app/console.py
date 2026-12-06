@@ -10,13 +10,15 @@ from .config import settings
 from .db import get_db, now
 from .models import User, VM, VMAccess, AuthSession, AuditEvent, TerminalTicket, SessionRecording
 from .security import admin
+from .machine_identity import identity_fields
 
 router = APIRouter(prefix="/api/admin", dependencies=[Depends(admin)])
 
 
 def vm_view(vm):
     return {key: getattr(vm, key) for key in ("id", "hostname", "ip_address", "port", "username",
-        "environment", "credential_ref", "host_key_type", "host_key_fingerprint", "host_key_pem", "is_active")}
+        "environment", "credential_ref", "host_key_type", "host_key_fingerprint", "host_key_pem", "is_active",
+        "protocol", "rdp_domain", "rdp_cert_fingerprint")}
 
 
 def person_view(user):
@@ -45,7 +47,7 @@ def overview(db=Depends(get_db)):
             "terminal_idle_seconds": settings.terminal_idle_seconds, "terminal_max_seconds": settings.terminal_max_seconds,
             "terminal_concurrency": settings.terminal_concurrency, "secure_cookies": settings.cookie_secure,
             "ticket_ttl_seconds": 30, "recording_enabled": settings.recording_enabled,
-            "recording_retention_days": settings.recording_retention_days},
+            "recording_retention_days": settings.recording_retention_days, "rdp_enabled": settings.rdp_enabled},
     }
 
 
@@ -64,13 +66,16 @@ def machines(q: str = Query("", max_length=100), status: Literal["all", "active"
 class VMChanges(BaseModel):
     model_config = ConfigDict(extra="forbid")
     hostname: str | None = Field(default=None, min_length=1, max_length=253)
+    protocol: Literal["ssh", "rdp"] | None = None
+    rdp_domain: str | None = Field(default=None, max_length=253, pattern=r"^[a-zA-Z0-9_.-]*$")
+    rdp_cert_fingerprint: str | None = Field(default=None, max_length=128)
     ip_address: str | None = Field(default=None, min_length=1, max_length=253, pattern=r"^[a-zA-Z0-9.:-]+$")
     port: int | None = Field(default=None, ge=1, le=65535)
-    username: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_.-]+$")
+    username: str | None = Field(default=None, min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_.@-]+$")
     environment: str | None = Field(default=None, min_length=1, max_length=64)
     credential_ref: str | None = Field(default=None, min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_-]+$")
-    host_key_pem: str | None = Field(default=None, min_length=10, max_length=4096)
-    host_key_fingerprint: str | None = Field(default=None, min_length=1, max_length=128)
+    host_key_pem: str | None = Field(default=None, max_length=4096)
+    host_key_fingerprint: str | None = Field(default=None, max_length=128)
     is_active: bool | None = None
 
 
@@ -82,17 +87,14 @@ def edit_machine(vm_id: int, body: VMChanges, request: Request, who=Depends(admi
     changes = body.model_dump(exclude_unset=True)
     if any(value is None for value in changes.values()):
         raise HTTPException(422, "Fields cannot be null")
+    if changes.get("protocol", vm.protocol) != vm.protocol:
+        raise HTTPException(409, "Register a separate machine to change its connection protocol")
     pin_fields = {"host_key_pem", "host_key_fingerprint"}
     if pin_fields & changes.keys():
         if not pin_fields <= changes.keys():
             raise HTTPException(422, "Supply both the approved public host key and fingerprint")
-        try:
-            key = asyncssh.import_public_key(changes["host_key_pem"])
-            if key.get_fingerprint() != changes["host_key_fingerprint"]:
-                raise ValueError()
-        except (ValueError, asyncssh.KeyImportError):
-            raise HTTPException(422, "Public host key and approved fingerprint must match")
-        changes["host_key_type"] = key.get_algorithm()
+    validated = identity_fields({**vm_view(vm), **changes})
+    changes.update({key: value for key, value in validated.items() if getattr(vm, key) != value})
     for name, value in changes.items():
         setattr(vm, name, value)
     audit(db, "vm.update", who[0].id, vm_id, ip=request.client.host if request.client else "",
@@ -176,7 +178,7 @@ def sessions(offset: int = Query(0, ge=0), limit: int = Query(15, ge=1, le=100),
         status = "expired" if row.expires_at <= now() and row.status != "deleted" else row.status
         return {"recording_status": status, "recording_duration": row.duration_ms / 1000,
                 "recording_expires_at": row.expires_at}
-    return {"total": total, "items": [{"id": ticket.id, "username": username, "hostname": hostname,
+    return {"total": total, "items": [{"id": ticket.id, "username": username, "hostname": hostname, "protocol": ticket.protocol,
         "started_at": ticket.consumed_at, "ended_at": ticket.ended_at,
         "status": "active" if not ticket.ended_at and ticket.lease_until > now() else "ended" if ticket.ended_at else "expired",
         **recording_info(ticket.id)} for ticket, username, hostname in results]}

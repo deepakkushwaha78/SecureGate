@@ -24,3 +24,9 @@ Deferred at the user's request: OIDC/SSO provider integration. Remaining later w
 
 
 Completed in the recording release: encrypted output/resize artifacts, per-record/session storage limits, admin playback and export with audit events, manual deletion, expiry cleanup and crash/partial status. Recording is optional per deployment and does not backfill earlier sessions. External object storage, immutable retention, key rotation and input/command-level recording remain future work.
+
+Windows RDP release: explicit SSH/RDP inventory, independently approved SHA256
+RDP certificate pins, NLA-only guacd gateway, vault-backed Windows passwords,
+shared access/ticket/revocation controls, browser desktop input and encrypted
+read-only desktop recording replay. See `windows-rdp.md` for deployment,
+network restrictions, supported controls and actual-Windows validation limits.

@@ -808,3 +808,282 @@ def test_cancelled_output_finishes_disk_write_before_finalization(client, vm, re
     asyncio.run(run())
     data=client.get(f'/api/admin/recordings/{ticket_id}').json()
     assert base64.b64decode(data['events'][0][2])==b'final output before disconnect'
+
+# Windows access shares authentication, assignments, tickets and recording storage.
+@pytest.fixture
+def windows_vm(client, monkeypatch):
+    monkeypatch.setattr(settings, 'rdp_enabled', True)
+    login(client)
+    response = client.post('/api/admin/vms', headers=HEADERS, json={
+        'hostname': 'windows-test', 'protocol': 'rdp', 'ip_address': '192.0.2.25',
+        'username': 'Administrator', 'environment': 'test', 'credential_ref': 'windows-test',
+        'rdp_cert_fingerprint': 'ab' * 32})
+    assert response.status_code == 201, response.text
+    return response.json()['id']
+
+
+def test_windows_registration_and_identity_validation(client, windows_vm):
+    data = client.get('/api/admin/vms').json()['items'][0]
+    assert data['protocol'] == 'rdp' and data['port'] == 3389
+    assert data['rdp_cert_fingerprint'] == ':'.join(['AB'] * 32)
+    assert data['host_key_pem'] == '' and 'password' not in data
+    assert client.patch(f'/api/admin/vms/{windows_vm}', headers=HEADERS,
+        json={'rdp_cert_fingerprint': 'cd' * 32, 'rdp_domain': 'EXAMPLE'}).status_code == 200
+    for body in ({'rdp_cert_fingerprint': 'ab' * 20}, {'rdp_cert_fingerprint': ''},
+                 {'protocol': 'ssh'}, {'password': 'must-never-be-accepted'}):
+        assert client.patch(f'/api/admin/vms/{windows_vm}', headers=HEADERS, json=body).status_code in {409, 422}
+    body = {'hostname': 'bad', 'protocol': 'rdp', 'ip_address': '192.0.2.26', 'username': 'Administrator',
+            'environment': 'test', 'credential_ref': 'test', 'rdp_cert_fingerprint': 'ab' * 20}
+    assert client.post('/api/admin/vms', headers=HEADERS, json=body).status_code == 422
+    body['rdp_cert_fingerprint'] = 'ab' * 32
+    body['host_key_pem'] = 'ssh-ed25519 pretend-key'
+    assert client.post('/api/admin/vms', headers=HEADERS, json=body).status_code == 422
+    login(client, 'alice')
+    assert client.get('/api/vms').json() == []
+    assert client.post('/api/admin/vms', headers=HEADERS, json=body).status_code == 403
+
+
+def test_windows_group_tickets_and_protocol_binding(client, vm, windows_vm, monkeypatch):
+    assert client.post('/api/terminal/tickets', headers=HEADERS, json={'vm_id': windows_vm}).status_code == 409
+    assert client.post('/api/desktop/tickets', headers=HEADERS, json={'vm_id': vm}).status_code == 409
+    group = create_group(client)
+    client.put(f'/api/admin/groups/{group}/members/2', headers=HEADERS)
+    client.put(f'/api/admin/groups/{group}/machines/{windows_vm}', headers=HEADERS)
+    login(client, 'alice')
+    machines = client.get('/api/vms').json()
+    assert len(machines) == 1 and machines[0]['protocol'] == 'rdp'
+    assert 'credential_ref' not in machines[0] and 'rdp_cert_fingerprint' not in machines[0]
+    token = client.post('/api/desktop/tickets', headers=HEADERS, json={'vm_id': windows_vm}).json()['ticket']
+    assert reserve_ticket(token) is None  # Wrong protocol does not consume the ticket.
+    assert reserve_ticket(token, 'rdp')
+    assert reserve_ticket(token, 'rdp') is None
+    token = client.post('/api/desktop/tickets', headers=HEADERS, json={'vm_id': windows_vm}).json()['ticket']
+    login(client)
+    client.delete(f'/api/admin/groups/{group}/members/2', headers=HEADERS)
+    assert reserve_ticket(token, 'rdp') is None
+    monkeypatch.setattr(settings, 'rdp_enabled', False)
+    assert client.post('/api/desktop/tickets', headers=HEADERS, json={'vm_id': windows_vm}).status_code == 503
+    assert client.post('/api/terminal/tickets', headers=HEADERS, json={'vm_id': vm}).status_code == 200
+
+
+def test_windows_websocket_origin_dispatch_and_revocation(client, windows_vm):
+    from starlette.websockets import WebSocketDisconnect
+    from app.rdp import instruction
+    token = client.post('/api/desktop/tickets', headers=HEADERS, json={'vm_id': windows_vm}).json()['ticket']
+    for headers in ({'origin': 'https://evil.example', 'sec-websocket-protocol': 'guacamole'},
+                    {'origin': settings.public_origin}):
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect('/ws/desktop?ticket=' + token, headers=headers): pass
+    async def fake_bridge(ws, machine, check):
+        assert machine.protocol == 'rdp' and await check()
+        await ws.send_text(instruction('size', 0, 1280, 720))
+        await ws.receive_text()
+        assert not await check()
+    with patch('app.main.rdp_bridge', fake_bridge):
+        with client.websocket_connect('/ws/desktop?ticket=' + token, headers={'origin': settings.public_origin}, subprotocols=['guacamole']) as socket:
+            assert '1280' in socket.receive_text()
+            sid = client.get('/api/admin/sessions').json()['items'][0]
+            assert sid['protocol'] == 'rdp'
+            assert client.post(f'/api/admin/sessions/{sid["id"]}/terminate', headers=HEADERS).status_code == 204
+            socket.send_text(instruction('nop'))
+            assert socket.receive()['type'] == 'websocket.close'
+    assert reserve_ticket(token, 'rdp') is None
+    assert client.get('/api/admin/sessions').json()['items'][0]['status'] == 'ended'
+
+
+def test_guacamole_parser_and_client_instruction_boundary():
+    from app.rdp import Parser, instruction, input_event
+    text = instruction('test', 'value,with;delimiters', 'café😀')
+    parser = Parser()
+    output = []
+    for char in text: output.extend(parser.feed(char))
+    assert output == [['test', 'value,with;delimiters', 'café😀']]
+    for message in ['-1.x;', '99999999.x;', '3.foo:', 'x.foo;', '١.foo;']:
+        with pytest.raises(ValueError): Parser().feed(message)
+    with pytest.raises(ValueError): Parser(16).feed('a' * 17)
+    for event in (['connect', 'password'], ['select', 'rdp'], ['argv', '1', 'password'],
+                  ['clipboard', '1', 'text/plain'], ['file', '1'], ['size', '9000', '2000'],
+                  ['mouse', '-1', '2', '0'], ['key', '12', '2'], ['sync', 'not-a-number']):
+        with pytest.raises(ValueError): input_event(event)
+    assert input_event(['mouse', '10', '20', '1'])
+    assert input_event(['key', '65535', '1'])
+    assert not input_event(['', 'ping', '123456'])
+    assert not input_event(['size', '1280', '720'])
+
+
+def test_real_guacd_transport_keeps_handshake_private(monkeypatch):
+    from app.rdp import bridge, Reader, instruction
+    from app.credentials import RDPCredential
+    secret = 'isolated-RDP-test-secret'
+    async def run():
+        received = []; server_errors = []; acknowledged = asyncio.Event(); closed = asyncio.Event()
+        async def server(reader, writer):
+            try:
+                protocol = Reader(reader)
+                assert await protocol.read() == ['select', 'rdp']
+                names = ['VERSION_1_5_0', 'hostname', 'port', 'username', 'password', 'domain', 'security',
+                         'ignore-cert', 'cert-tofu', 'cert-fingerprints', 'disable-copy', 'disable-paste', 'enable-drive', 'color-depth']
+                writer.write(instruction('args', *names).encode()); await writer.drain()
+                while True:
+                    item = await protocol.read()
+                    if item[0] == 'connect': break
+                options = dict(zip(names, item[1:]))
+                assert options['password'] == secret and options['username'] == 'Administrator'
+                assert options['hostname'] == '192.0.2.25' and options['port'] == '3389'
+                assert options['security'] == 'nla' and options['ignore-cert'] == options['cert-tofu'] == 'false'
+                assert options['cert-fingerprints'] == 'sha256:' + ':'.join(['AB'] * 32)
+                assert options['disable-copy'] == options['disable-paste'] == 'true' and options['enable-drive'] == 'false'
+                assert options['color-depth'] == '32'
+                writer.write((instruction('ready', 'PRIVATE-GUACD-CONNECTION-ID') + instruction('size', 0, 1280, 720) + instruction('sync', 123)).encode())
+                await writer.drain()
+                received.append(await protocol.read()); acknowledged.set()
+                assert await reader.read() == b''
+            except Exception as error:
+                server_errors.append(error)
+            finally:
+                writer.close(); await writer.wait_closed(); closed.set()
+        class Socket:
+            def __init__(self): self.sent = []; self.display = asyncio.Event(); self.once = False
+            async def send_text(self, data):
+                self.sent.append(data)
+                if 'size' in data: self.display.set()
+            async def receive(self):
+                await self.display.wait()
+                if self.once:
+                    await acknowledged.wait()
+                    return {'type': 'websocket.disconnect'}
+                self.once = True
+                return {'type': 'websocket.receive', 'text': instruction('key', 65535, 1)}
+        class Recording:
+            def __init__(self): self.sent = []; self.started = False
+            async def start(self): self.started = True
+            async def output(self, data): self.sent.append(data)
+        async def credential(_, reference):
+            assert reference == 'windows-test'
+            return RDPCredential(secret)
+        async def allowed(): return True
+        vm = SimpleNamespace(ip_address='192.0.2.25', port=3389, username='Administrator', rdp_domain='EXAMPLE',
+                             credential_ref='windows-test', rdp_cert_fingerprint='ab' * 32)
+        async with await asyncio.start_server(server, '127.0.0.1', 0) as daemon:
+            monkeypatch.setattr(settings, 'rdp_enabled', True)
+            monkeypatch.setattr(settings, 'guacd_host', '127.0.0.1')
+            monkeypatch.setattr(settings, 'guacd_port', daemon.sockets[0].getsockname()[1])
+            socket = Socket(); recording = Recording()
+            with patch('app.rdp.OpenBaoRDPProvider.get', credential):
+                await asyncio.wait_for(bridge(socket, vm, allowed, recording), 10)
+            await asyncio.wait_for(closed.wait(), 3)
+            assert not server_errors, server_errors
+            assert received == [['key', '65535', '1']]
+            assert recording.started and b'size' in b''.join(recording.sent)
+            assert secret not in ''.join(socket.sent) and 'PRIVATE-GUACD-CONNECTION-ID' not in ''.join(socket.sent)
+            assert secret.encode() not in b''.join(recording.sent)
+    asyncio.run(run())
+
+
+def test_windows_recordings_and_error_messages_do_not_leak(client, windows_vm, recording_settings):
+    from app.rdp import instruction, RDPRejected
+    secret = 'never-forward-password-in-upstream-error'
+    token = client.post('/api/desktop/tickets', headers=HEADERS, json={'vm_id': windows_vm}).json()['ticket']
+    async def record(ws, machine, check, recorder):
+        await recorder.start()
+        await recorder.output(instruction('size', 0, 1280, 720).encode())
+        await ws.send_text(instruction('sync', 100))
+        await ws.receive_text()
+        raise RDPRejected(secret)
+    with patch('app.main.rdp_bridge', record):
+        with client.websocket_connect('/ws/desktop?ticket=' + token, headers={'origin': settings.public_origin}, subprotocols=['guacamole']) as socket:
+            assert 'sync' in socket.receive_text()
+            socket.send_text(instruction('key', 65535, 1))
+            message = socket.receive_text()
+            assert 'error' in message and secret not in message
+            assert socket.receive()['type'] == 'websocket.close'
+    sid = client.get('/api/admin/sessions').json()['items'][0]['id']
+    data = client.get(f'/api/admin/recordings/{sid}').json()
+    assert data['protocol'] == 'rdp' and data['recorded'] == 'desktop-display'
+    assert data['width'] == 1280 and data['height'] == 720
+    assert len(data['events']) == 1 and secret not in str(data)
+    assert secret not in client.get('/api/admin/audit').text
+    login(client, 'alice')
+    assert client.get(f'/api/admin/recordings/{sid}').status_code == 403
+
+
+def test_rdp_vault_path_validation_and_token_revocation(monkeypatch):
+    import httpx
+    from app.credentials import OpenBaoRDPProvider
+    calls = []; failed = [False]
+    def route(request):
+        calls.append(request.url.path)
+        if request.url.path.endswith('/login'): return httpx.Response(200, json={'auth': {'client_token': 'test-only-token'}})
+        if request.method == 'GET':
+            assert request.headers['X-Vault-Token'] == 'test-only-token'
+            return httpx.Response(403 if failed[0] else 200, json={'data': {'data': {'password': 'test-only-password'}}})
+        return httpx.Response(204)
+    original = httpx.AsyncClient
+    def client(**kwargs): return original(**kwargs, transport=httpx.MockTransport(route))
+    async def run():
+        with patch('app.credentials.httpx.AsyncClient', client):
+            credential = await OpenBaoRDPProvider().get('windows-test')
+            assert credential.password == 'test-only-password' and 'test-only-password' not in repr(credential)
+            assert '/v1/secret/data/securegate/rdp/windows-test' in calls
+            assert calls[-1] == '/v1/auth/token/revoke-self'
+            failed[0] = True
+            with pytest.raises(httpx.HTTPStatusError): await OpenBaoRDPProvider().get('windows-test')
+            assert calls[-1] == '/v1/auth/token/revoke-self'
+    asyncio.run(run())
+
+
+def test_windows_handshake_rejects_daemon_without_certificate_pinning(monkeypatch):
+    from app.rdp import bridge, Reader, instruction, RDPRejected
+    from app.credentials import RDPCredential
+    async def run():
+        transmitted = []; finished = asyncio.Event()
+        async def server(reader, writer):
+            assert await Reader(reader).read() == ['select', 'rdp']
+            writer.write(instruction('args', 'hostname', 'username', 'password').encode())
+            await writer.drain()
+            transmitted.append(await reader.read())
+            writer.close(); await writer.wait_closed(); finished.set()
+        class Socket:
+            async def send_text(self, data): raise AssertionError('Unsupported daemon must not reach browser')
+        async def credential(_, ref): return RDPCredential('never-send-this')
+        async def allowed(): return True
+        machine = SimpleNamespace(credential_ref='test')
+        async with await asyncio.start_server(server, '127.0.0.1', 0) as daemon:
+            monkeypatch.setattr(settings, 'rdp_enabled', True)
+            monkeypatch.setattr(settings, 'guacd_host', '127.0.0.1')
+            monkeypatch.setattr(settings, 'guacd_port', daemon.sockets[0].getsockname()[1])
+            with patch('app.rdp.OpenBaoRDPProvider.get', credential), pytest.raises(RDPRejected):
+                await bridge(Socket(), machine, allowed)
+            await asyncio.wait_for(finished.wait(), 3)
+            assert transmitted == [b'']
+    asyncio.run(run())
+
+
+def test_windows_recording_failure_closes_connection(client, windows_vm, recording_settings, monkeypatch):
+    monkeypatch.setattr(settings, 'recording_total_bytes', 1)
+    async def record(ws, machine, check, recorder):
+        await recorder.start()
+        raise AssertionError('Full storage must close before desktop output')
+    token = client.post('/api/desktop/tickets', headers=HEADERS, json={'vm_id': windows_vm}).json()['ticket']
+    with patch('app.main.rdp_bridge', record):
+        with client.websocket_connect('/ws/desktop?ticket=' + token, headers={'origin': settings.public_origin}, subprotocols=['guacamole']) as socket:
+            assert 'Session recording is unavailable' in socket.receive_text()
+            assert socket.receive()['type'] == 'websocket.close'
+    assert client.get('/api/admin/audit?q=terminal.end').json()['items'][0]['outcome'] == 'recording_failed'
+
+
+def test_windows_migration_preserves_existing_ssh_records(client, vm):
+    token = client.post('/api/terminal/tickets', headers=HEADERS, json={'vm_id': vm}).json()['ticket']
+    config = Config(str(Path(__file__).resolve().parents[1] / 'alembic.ini'))
+    config.set_main_option('script_location', str(Path(__file__).resolve().parents[1] / 'migrations'))
+    with SessionLocal() as db:
+        saved = db.get(VM, vm)
+        pin = saved.host_key_fingerprint
+        credential_ref = saved.credential_ref
+    command.downgrade(config, '0003')
+    command.upgrade(config, 'head')
+    with SessionLocal() as db:
+        restored = db.get(VM, vm)
+        assert restored.protocol == 'ssh' and restored.host_key_fingerprint == pin and restored.credential_ref == credential_ref
+        assert db.scalar(select(TerminalTicket).where(TerminalTicket.token_hash == digest(token))).protocol == 'ssh'
+    assert reserve_ticket(token)

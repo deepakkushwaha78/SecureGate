@@ -1,6 +1,6 @@
 # SecureGate
 
-Identity-based browser SSH access. The backend retrieves private keys from OpenBao; browsers receive terminal output, never SSH credentials.
+Identity-based browser access to SSH terminals and Windows RDP desktops. The backend retrieves credentials from OpenBao; browsers receive terminal output or desktop displays, never stored login credentials.
 
 This is a working access gateway with an administration console. It includes a React/xterm terminal, FastAPI authentication and administration APIs, PostgreSQL sessions and assignments, single-use terminal tickets, OpenBao AppRole integration, pinned SSH host keys, and audit events. TLS terminates at Nginx.
 
@@ -57,5 +57,7 @@ Tests refuse to run destructive fixtures unless the database name is `securegate
 See [groups and MFA](docs/groups-and-mfa.md) for enrollment, access inheritance, encryption-key backup, and operator recovery.
 
 See [session recording](docs/session-recording.md) for capture scope, encrypted storage, retention, limits and replay.
+
+See [Windows desktop access](docs/windows-rdp.md) for RDP setup, certificate verification, vault provisioning and validation boundaries.
 
 See [architecture](docs/architecture.md), [threat model](docs/threat-model.md), and [remaining work](docs/roadmap.md).

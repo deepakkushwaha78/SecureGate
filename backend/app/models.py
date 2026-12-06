@@ -29,6 +29,9 @@ class VM(Base):
     __tablename__ = "vms"
     id: Mapped[int] = mapped_column(primary_key=True)
     hostname: Mapped[str] = mapped_column(String(253))
+    protocol: Mapped[str] = mapped_column(String(8), default="ssh", server_default="ssh")
+    rdp_domain: Mapped[str] = mapped_column(String(253), default="", server_default="")
+    rdp_cert_fingerprint: Mapped[str] = mapped_column(String(95), default="", server_default="")
     ip_address: Mapped[str] = mapped_column(String(253))
     port: Mapped[int] = mapped_column(default=22)
     username: Mapped[str] = mapped_column(String(64))
@@ -64,6 +67,7 @@ class TerminalTicket(Base):
     token_hash: Mapped[str] = mapped_column(String(64), unique=True)
     session_id: Mapped[int] = mapped_column(ForeignKey("auth_sessions.id"))
     vm_id: Mapped[int] = mapped_column(ForeignKey("vms.id"))
+    protocol: Mapped[str] = mapped_column(String(8), default="ssh", server_default="ssh")
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

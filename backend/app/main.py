@@ -2,6 +2,7 @@ import asyncio
 import secrets
 from datetime import timedelta
 from contextlib import suppress
+from typing import Literal
 import asyncssh
 from starlette.websockets import WebSocketDisconnect
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket
@@ -21,6 +22,8 @@ from .account import router as account_router
 from . import mfa
 from .recordings import router as recordings_router, recording_lifespan
 from .recording_store import Recorder, RecordingUnavailable, RecordingLimit
+from .machine_identity import identity_fields
+from .rdp import bridge as rdp_bridge, instruction as guac_instruction, RDPRejected
 
 app = FastAPI(title="SecureGate", docs_url=None, redoc_url=None, openapi_url=None, lifespan=recording_lifespan)
 app.include_router(console_router)
@@ -124,28 +127,30 @@ def list_vms(who=Depends(identity), db=Depends(get_db)):
     if user.role != "admin":
         query = query.where(access_condition(user.id))
     return [{"id": vm.id, "hostname": vm.hostname, "environment": vm.environment,
-             "username": vm.username, "ip_address": vm.ip_address, "port": vm.port, "is_active": vm.is_active} for vm in db.scalars(query.order_by(VM.hostname))]
+             "username": vm.username, "ip_address": vm.ip_address, "port": vm.port,
+             "protocol": vm.protocol, "rdp_domain": vm.rdp_domain, "is_active": vm.is_active} for vm in db.scalars(query.order_by(VM.hostname))]
 
 class VMInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     hostname: str = Field(min_length=1, max_length=253)
+    protocol: Literal["ssh", "rdp"] = "ssh"
+    rdp_domain: str = Field(default="", max_length=253, pattern=r"^[a-zA-Z0-9_.-]*$")
+    rdp_cert_fingerprint: str = Field(default="", max_length=128)
     ip_address: str = Field(min_length=1, max_length=253, pattern=r"^[a-zA-Z0-9.:-]+$")
     port: int = Field(default=22, ge=1, le=65535)
-    username: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_.-]+$")
+    username: str = Field(min_length=1, max_length=64, pattern=r"^[a-zA-Z0-9_.@-]+$")
     environment: str = Field(min_length=1, max_length=64)
     credential_ref: str = Field(min_length=1, max_length=128, pattern=r"^[a-zA-Z0-9_-]+$")
-    host_key_pem: str = Field(min_length=10, max_length=4096)
-    host_key_fingerprint: str = Field(min_length=1, max_length=128)
+    host_key_pem: str = Field(default="", max_length=4096)
+    host_key_fingerprint: str = Field(default="", max_length=128)
 
 @app.post("/api/admin/vms", status_code=201)
 def create_vm(body: VMInput, request: Request, who=Depends(admin), db=Depends(get_db)):
-    try:
-        key = asyncssh.import_public_key(body.host_key_pem)
-        if key.get_fingerprint() != body.host_key_fingerprint:
-            raise ValueError()
-    except (ValueError, asyncssh.KeyImportError):
-        raise HTTPException(422, "Public host key and approved fingerprint must match")
-    vm = VM(**body.model_dump(), host_key_type=key.get_algorithm())
+    values = body.model_dump()
+    if "port" not in body.model_fields_set and body.protocol == "rdp":
+        values["port"] = 3389
+    values.update(identity_fields(values))
+    vm = VM(**values)
     db.add(vm)
     db.flush()
     audit(db, "vm.create", who[0].id, vm.id, ip=source(request))
@@ -197,6 +202,7 @@ class TicketRequest(BaseModel):
     vm_id: int
 
 @app.post("/api/terminal/tickets")
+@app.post("/api/desktop/tickets")
 def issue_ticket(body: TicketRequest, request: Request, who=Depends(identity), db=Depends(get_db)):
     user, session = who
     vm = db.get(VM, body.vm_id)
@@ -204,8 +210,13 @@ def issue_ticket(body: TicketRequest, request: Request, who=Depends(identity), d
         audit(db, "terminal.ticket", user.id, ip=source(request), outcome="denied")
         db.commit()
         raise HTTPException(403, "VM access denied")
+    protocol = "rdp" if request.url.path == "/api/desktop/tickets" else "ssh"
+    if vm.protocol != protocol:
+        raise HTTPException(409, "Connection endpoint does not match the machine protocol")
+    if protocol == "rdp" and not settings.rdp_enabled:
+        raise HTTPException(503, "Windows desktop access is not enabled on this gateway")
     token = secrets.token_urlsafe(32)
-    db.add(TerminalTicket(token_hash=digest(token), session_id=session.id, vm_id=vm.id,
+    db.add(TerminalTicket(token_hash=digest(token), session_id=session.id, vm_id=vm.id, protocol=protocol,
                           expires_at=now() + timedelta(seconds=30)))
     # Expired unused tickets carry no audit value and can be removed opportunistically.
     db.execute(delete(TerminalTicket).where(TerminalTicket.expires_at < now(), TerminalTicket.consumed_at.is_(None)))
@@ -213,10 +224,10 @@ def issue_ticket(body: TicketRequest, request: Request, who=Depends(identity), d
     return {"ticket": token, "expires_in": 30}
 
 
-def reserve_ticket(token):
+def reserve_ticket(token, protocol="ssh"):
     with SessionLocal() as db:
         ticket = db.scalar(select(TerminalTicket).where(TerminalTicket.token_hash == digest(token)).with_for_update())
-        if not ticket or ticket.consumed_at or ticket.expires_at <= now():
+        if not ticket or ticket.protocol != protocol or ticket.consumed_at or ticket.expires_at <= now():
             return None
         session = db.get(AuthSession, ticket.session_id)
         if not session:
@@ -224,7 +235,7 @@ def reserve_ticket(token):
         user = db.scalar(select(User).where(User.id == session.user_id).with_for_update())
         vm = db.get(VM, ticket.vm_id)
         ticket.consumed_at = now()
-        if not live_session(session) or not can_connect(db, user, vm):
+        if not live_session(session) or not can_connect(db, user, vm) or vm.protocol != protocol:
             audit(db, "terminal.denied", user.id if user else None, ticket.vm_id, session.id, outcome="denied")
             ticket.ended_at = now()
             db.commit()
@@ -242,6 +253,7 @@ def reserve_ticket(token):
         return ticket.id, session.id, user.id, vm
 
 @app.websocket("/ws/terminal")
+@app.websocket("/ws/desktop")
 async def terminal(ws: WebSocket):
     if ws.headers.get("origin") != settings.public_origin:
         await ws.close(code=1008)
@@ -250,13 +262,23 @@ async def terminal(ws: WebSocket):
     if len(token) > 128:
         await ws.close(code=1008)
         return
-    reserved = await asyncio.to_thread(reserve_ticket, token)
+    desktop = ws.url.path == "/ws/desktop"
+    protocol = "rdp" if desktop else "ssh"
+    if desktop and (not settings.rdp_enabled or "guacamole" not in ws.scope.get("subprotocols", [])):
+        await ws.close(code=1008)
+        return
+    reserved = await asyncio.to_thread(reserve_ticket, token, protocol)
     if not reserved:
         await ws.close(code=1008)
         return
     ticket_id, session_id, user_id, vm = reserved
     outcome = "success"
-    recorder = Recorder(ticket_id) if settings.recording_enabled else None
+    recorder = Recorder(ticket_id, protocol) if settings.recording_enabled else None
+    async def error(message):
+        if desktop:
+            await ws.send_text(guac_instruction("error", message, 0x0200))
+        else:
+            await ws.send_json({"type": "error", "message": message})
     def check():
         with SessionLocal() as db:
             session = db.get(AuthSession, session_id)
@@ -268,11 +290,12 @@ async def terminal(ws: WebSocket):
             db.commit()
             return True
     try:
-        await ws.accept()
+        await ws.accept(subprotocol="guacamole" if desktop else None)
+        connect_bridge = rdp_bridge if desktop else bridge
         if recorder:
-            await bridge(ws, vm, lambda: asyncio.to_thread(check), recorder)
+            await connect_bridge(ws, vm, lambda: asyncio.to_thread(check), recorder)
         else:
-            await bridge(ws, vm, lambda: asyncio.to_thread(check))
+            await connect_bridge(ws, vm, lambda: asyncio.to_thread(check))
     except asyncio.CancelledError:
         outcome = "cancelled"
         raise
@@ -281,20 +304,24 @@ async def terminal(ws: WebSocket):
     except RecordingLimit:
         outcome = "recording_limit"
         with suppress(Exception):
-            await ws.send_json({"type": "error", "message": "Recording limit reached. Reconnect to start a new session."})
+            await error("Recording limit reached. Reconnect to start a new session.")
     except RecordingUnavailable:
         outcome = "recording_failed"
         with suppress(Exception):
-            await ws.send_json({"type": "error", "message": "Session recording is unavailable. Connection closed."})
+            await error("Session recording is unavailable. Connection closed.")
     except asyncssh.HostKeyNotVerifiable:
         outcome = "host_key_rejected"
         with suppress(Exception):
-            await ws.send_json({"type": "error", "message": "Host key verification failed"})
+            await error("Host key verification failed")
+    except RDPRejected:
+        outcome = "rdp_rejected"
+        with suppress(Exception):
+            await error("RDP connection rejected. Check the approved certificate fingerprint, Windows credentials and server availability.")
     except Exception:
         outcome = "failed"
         # Exception strings can contain secret provider responses; never send or log them.
         with suppress(Exception):
-            await ws.send_json({"type": "error", "message": "Terminal connection ended"})
+            await error("Remote desktop connection ended" if desktop else "Terminal connection ended")
     finally:
         if recorder:
             try:

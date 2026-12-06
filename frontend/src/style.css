@@ -3026,3 +3026,12 @@ td strong {
     gap: 5px;
   }
 }
+/* Windows remote desktop shares the session chrome with SSH. */
+.desktop-screen { min-height: 420px; overflow: auto; background: #101827; padding: 16px; }
+.desktop-screen > div { margin: 0 auto; outline: none; }
+.desktop-screen > div:focus-visible { outline: 2px solid var(--accent, #20c4b4); outline-offset: 4px; }
+.desktop-protocol { padding: 3px 7px; border: 1px solid #53627a; border-radius: 4px; font-size: 10px; letter-spacing: .08em; }
+.desktop-panel .terminal-bar { flex-wrap: wrap; gap: 12px; }
+.desktop-panel .terminal-bar > span { flex-wrap: wrap; }
+.desktop-replay { min-height: 280px; height: auto; max-height: 65vh; padding: 10px; }
+.desktop-replay > div { margin: 0 auto; }

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
+import Guacamole from "guacamole-common-js";
 import "@xterm/xterm/css/xterm.css";
 import { api } from "../api";
 import { useResource } from "../hooks";
@@ -7,6 +8,7 @@ import { Alert, Badge, Icon, Loading, Modal } from "../components/ui";
 
 type Event = [number, "o", string] | [number, "r", [number, number]];
 type Recording = {
+  protocol?: "ssh" | "rdp";
   session_id: number;
   width: number;
   height: number;
@@ -43,6 +45,69 @@ export function RecordingPlayer({
   const [downloadError, setDownloadError] = useState("");
   useEffect(() => {
     if (!data || !container.current) return;
+    if (data.protocol === "rdp") {
+      const host = container.current;
+      let client: InstanceType<typeof Guacamole.Client>;
+      let parser: InstanceType<typeof Guacamole.Parser>;
+      let index = 0;
+      let queue = Promise.resolve();
+      const imageStreams = new Set<string>();
+      const fit = () => {
+        const display = client.getDisplay();
+        if (display.getWidth()) display.scale(Math.min(1, host.clientWidth / display.getWidth()));
+      };
+      const reset = () => {
+        client?.disconnect();
+        const tunnel = new Guacamole.Tunnel();
+        client = new Guacamole.Client(tunnel);
+        parser = new Guacamole.Parser();
+        parser.oninstruction = (opcode, args) => {
+          if (opcode === "img") imageStreams.add(args[0]);
+          if (opcode === "end") imageStreams.delete(args[0]);
+          // Recorded output only. This tunnel has no network implementation.
+          if (opcode !== "disconnect") tunnel.oninstruction?.(opcode, args);
+        };
+        client.connect();
+        tunnel.setState(1);
+        client.getDisplay().onresize = fit;
+        host.replaceChildren(client.getDisplay().getElement());
+        index = 0;
+        imageStreams.clear();
+      };
+      reset();
+      const observer = new ResizeObserver(fit);
+      observer.observe(host);
+      advance.current = (target, restart = false) => {
+        const version = generation.current;
+        queue = queue.then(async () => {
+          if (version !== generation.current) return;
+          if (restart) reset();
+          while (index < data.events.length && data.events[index][0] <= target) {
+            if (version !== generation.current) return;
+            const event = data.events[index++];
+            if (event[1] === "o") {
+              const bytes = Uint8Array.from(atob(event[2]), char => char.charCodeAt(0));
+              parser.receive(new TextDecoder().decode(bytes));
+            }
+            // Yield periodically so a long seek can be cancelled.
+            if (index % 100 === 0) await new Promise<void>(resolve => setTimeout(resolve, 0));
+          }
+          // An image header can precede its blob/end events in a later tick.
+          // Waiting for that unfinished image here would prevent the next tick
+          // from delivering the bytes needed to unblock the renderer.
+          if (!imageStreams.size)
+            await new Promise<void>(resolve => client.getDisplay().flush(resolve));
+          fit();
+        });
+        return queue;
+      };
+      positionRef.current = 0; setPosition(0);
+      return () => {
+        generation.current++;
+        advance.current = async () => {};
+        observer.disconnect(); client.disconnect(); host.replaceChildren();
+      };
+    }
     const term = new Terminal({
       cols: data.width,
       rows: data.height,
@@ -90,6 +155,7 @@ export function RecordingPlayer({
     if (!playing || !data) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
+    const version = generation.current;
     const base = positionRef.current;
     const started = performance.now();
     const tick = async () => {
@@ -98,7 +164,7 @@ export function RecordingPlayer({
         base + ((performance.now() - started) / 1000) * speed,
       );
       await advance.current(target);
-      if (stopped) return;
+      if (stopped || version !== generation.current) return;
       positionRef.current = target;
       setPosition(target);
       if (target >= data.duration) setPlaying(false);
@@ -114,6 +180,10 @@ export function RecordingPlayer({
     setPlaying(false);
     setSeeking(true);
     const version = ++generation.current;
+    // Keep the controlled slider at the selected value while decoding. Otherwise
+    // the browser restores its old value and can emit a second, stale seek.
+    positionRef.current = target;
+    setPosition(target);
     await advance.current(target, true);
     if (version === generation.current) {
       positionRef.current = target;
@@ -147,7 +217,7 @@ export function RecordingPlayer({
     <Modal
       wide
       title={`Session #${sessionId} recording`}
-      description="Terminal output replay · viewing and exports are audited"
+      description={`${data?.protocol === "rdp" ? "Desktop display" : "Terminal output"} replay · viewing and exports are audited`}
       close={close}
     >
       <div className="modal-body replay-body">
@@ -168,9 +238,9 @@ export function RecordingPlayer({
               </span>
             </div>
             <div
-              className="replay-screen"
+              className={`replay-screen ${data.protocol === "rdp" ? "desktop-replay" : ""}`}
               ref={container}
-              aria-label="Recorded terminal output"
+              aria-label={data.protocol === "rdp" ? "Recorded Windows desktop" : "Recorded terminal output"}
             />
             <div className="replay-controls">
               <button className="primary" onClick={play} disabled={seeking}>
@@ -205,7 +275,7 @@ export function RecordingPlayer({
               onChange={(e) => void seek(Number(e.target.value))}
             />
             <p className="replay-note">
-              Exports contain decrypted terminal output. Keep downloaded
+              Exports contain decrypted session output. Keep downloaded
               recordings private.
             </p>
           </>

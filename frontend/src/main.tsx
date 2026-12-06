@@ -36,6 +36,7 @@ const TerminalView = lazy(() =>
     default: module.TerminalView,
   })),
 );
+const DesktopView = lazy(() => import("./features/DesktopView").then((module) => ({ default: module.DesktopView })));
 import "./style.css";
 
 const navigation: {
@@ -50,7 +51,7 @@ const navigation: {
   { id: "groups", name: "Groups", icon: "users", admin: true },
   { id: "account", name: "My security", icon: "lock" },
   { id: "access", name: "Access control", icon: "access", admin: true },
-  { id: "sessions", name: "Terminal sessions", icon: "sessions", admin: true },
+  { id: "sessions", name: "Remote sessions", icon: "sessions", admin: true },
   { id: "audit", name: "Audit log", icon: "audit", admin: true },
   { id: "settings", name: "Security policies", icon: "settings", admin: true },
 ];
@@ -340,6 +341,10 @@ function Workspace({
       );
       return;
     }
+    if (vm.protocol === "rdp" && !terminalPolicy.data.rdp_enabled) {
+      setToast("Windows desktop access is disabled on this gateway.");
+      return;
+    }
     if (machine && machine.id !== vm.id) {
       setSwitchTo(vm);
       return;
@@ -450,7 +455,7 @@ function Workspace({
           >
             <Icon name="sessions" />
             <span>
-              <strong>Open terminal</strong>
+              <strong>{machine.protocol === "rdp" ? "Open desktop" : "Open terminal"}</strong>
               <small>{machine.hostname}</small>
             </span>
             <Icon name="chevron" size={14} />
@@ -544,10 +549,10 @@ function Workspace({
             <div className="notice recording-notice">
               <Icon name="audit" size={17} />
               <span>
-                <strong>Terminal sessions are recorded.</strong> Administrators
-                can replay output. Recordings are retained for{" "}
+                <strong>Remote sessions are recorded.</strong> Administrators
+                can replay terminal output and desktop displays. Recordings are retained for{" "}
                 {terminalPolicy.data.retention_days} days. Sensitive information
-                printed in the terminal may be included.
+                visible in the session may be included.
               </span>
             </div>
           )}
@@ -588,21 +593,20 @@ function Workspace({
             <div hidden={view !== "terminal"}>
               <Heading
                 title={machine.hostname}
-                description={`Browser terminal · ${machine.username}@${machine.ip_address}:${machine.port}`}
+                description={`${machine.protocol === "rdp" ? "Windows desktop · RDP" : "Browser terminal · SSH"} · ${machine.username}@${machine.ip_address}:${machine.port}`}
               >
-                <Badge>Host key checks required</Badge>
+                <Badge>{machine.protocol === "rdp" ? "Certificate pin required" : "Host key checks required"}</Badge>
               </Heading>
               <Suspense fallback={<Loading />}>
-                <TerminalView
+                {machine.protocol === "rdp" ? <DesktopView vm={machine} key={machine.id} recordingEnabled={!!terminalPolicy.data?.recording_enabled} close={() => setEnding(true)} /> : <TerminalView
                   key={machine.id}
                   vm={machine}
                   close={() => setEnding(true)}
-                />
+                />}
               </Suspense>
               <div className="page-footnote">
                 <Icon name="lock" size={15} />
-                Your SSH credential stays on the gateway. Closing this session
-                disconnects the terminal.
+                Your connection credential stays on the gateway. Closing this session disconnects remote access.
               </div>
             </div>
           )}
@@ -670,8 +674,8 @@ function Workspace({
         <Modal
           title={
             switchTo
-              ? "Switch terminal connection?"
-              : "End this terminal session?"
+              ? "Switch remote connection?"
+              : "End this remote session?"
           }
           close={() => {
             setEnding(false);
